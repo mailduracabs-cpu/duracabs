@@ -296,14 +296,16 @@ public function hasVendorPayout(): bool
 
     public function isRunning(): bool
     {
-        return $this->status === self::STATUS_RUNNING
-            || $this->booking_status === self::STATUS_RUNNING;
+        return ! $this->isTerminal()
+            && ($this->status === self::STATUS_RUNNING
+                || $this->booking_status === self::STATUS_RUNNING);
     }
 
     public function isReturnPending(): bool
     {
-        return $this->status === self::STATUS_RETURN_PENDING
-            || $this->booking_status === self::STATUS_RETURN_PENDING;
+        return ! $this->isTerminal()
+            && ($this->status === self::STATUS_RETURN_PENDING
+                || $this->booking_status === self::STATUS_RETURN_PENDING);
     }
 
     public function isCompleted(): bool
@@ -417,6 +419,11 @@ public function hasVendorPayout(): bool
         });
 
         static::updating(function (self $booking): void {
+            // Keep cancellation authoritative when a previous trip status remains.
+            if ($booking->status === self::STATUS_CANCELLED) {
+                $booking->booking_status = self::STATUS_CANCELLED;
+            }
+
             if ($booking->isDirty('vehicle_id')) {
                 $booking->syncVehicleData();
             }
