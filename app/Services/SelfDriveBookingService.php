@@ -34,7 +34,7 @@ class SelfDriveBookingService
     }
 
     /**
-     * Create a self-drive booking without changing the existing Flutter payload.
+     * Stage a self-drive payment checkout; create the booking only after verified capture.
      */
     public function create(array $data, ?User $authenticatedUser = null): array
     {
@@ -42,7 +42,7 @@ class SelfDriveBookingService
             return $this->failure('Self drive bookings table not found.', 500);
         }
 
-        $customer = $this->resolveCustomer($data, $authenticatedUser);
+        $customer = $authenticatedUser; // Never accept client-supplied identity for checkout.
 
         if (! $customer) {
             return $this->failure('Customer not found. Please login again.', 401);
@@ -141,7 +141,7 @@ class SelfDriveBookingService
                     return $this->failure($exception->getMessage(), 422);
                 }
                 $payment = $this->calculatePayment($pricing['payable_amount'], $data);
-                $bookingNo = $this->generateBookingNumber();
+                $bookingNo = null; // Assigned only after captured payment.
                 $documentStatus = $this->resolveDocumentStatus($customer);
 
                 $bookingData = [
@@ -162,7 +162,7 @@ class SelfDriveBookingService
                     'price_per_day' => $pricing['price_per_day'],
                     'total_amount' => $pricing['rent'],
                     'status' => SelfDriveBooking::STATUS_PENDING,
-                    'booking_status' => 'pending_vendor_confirmation',
+                    'booking_status' => 'pending_payment',
                     'vendor_confirmation_status' => 'pending',
                     'document_status' => $documentStatus,
                     'payment_type' => $payment['payment_type'],
@@ -218,13 +218,27 @@ class SelfDriveBookingService
                 ]);
 
                 /** @var SelfDriveBooking $booking */
-                $booking = SelfDriveBooking::query()->create($bookingData);
+                $booking = new SelfDriveBooking();
+                $booking->forceFill($bookingData);
+                $checkout = app(BookingPaymentCheckoutService::class)->stage(
+                    $customer->id, 'self_drive', ['attributes' => $booking->getAttributes()],
+                    (float) $pricing['payable_amount'], $payment['payment_type'],
+                    $payment['payment_type'] === 'full'
+                        ? (float) $pricing['payable_amount']
+                        : min(500.00, (float) $pricing['payable_amount'])
+                );
+                $booking->id = -(int) $checkout->id;
+                $booking->setRelation('vehicle', $vehicle);
+                $booking->setRelation('customer', $customer);
 
                 return [
                     'status' => true,
-                    'message' => 'Booking request created successfully.',
+                    'message' => 'Payment checkout ready. Booking will be created after verified payment.',
                     'code' => 201,
-                    'data' => array_merge($this->formatBooking($booking->fresh()), [
+                    'data' => array_merge($this->formatBooking($booking), [
+                        'booking_created' => false,
+                        'checkout_id' => $checkout->id,
+                        'payment_amount' => (float) $checkout->amount,
                         'selected_hours' => $pricing['selected_hours'],
                         'chargeable_hours' => $pricing['chargeable_hours'],
                         'estimated_rent' => $pricing['rent'],
@@ -237,7 +251,7 @@ class SelfDriveBookingService
                 ];
             }, 3);
 
-            if ($result['status'] ?? false) {
+            if (($result['status'] ?? false) && ($result['data']['booking_created'] ?? false)) {
                 $this->afterBookingCreated($result['data'] ?? [], $customer, $data);
             }
 
@@ -476,134 +490,34 @@ class SelfDriveBookingService
 
     public function createRazorpayOrder(int|string $bookingId): array
     {
-        $booking = $this->findBooking($bookingId);
-
-        if (! $booking) {
-            return $this->failure('Booking not found.', 404);
+        $customer = request()->user();
+        if (! $customer) {
+            return $this->failure('Unauthenticated.', 401);
         }
-
-        $amount = max(0, (float) $booking->remaining_amount);
-
-        if ($amount <= 0) {
-            return $this->failure('No pending amount for this booking.', 422);
-        }
-
-        $result = RazorpayService::createOrder(
-            amount: $amount,
-            receipt: $booking->booking_no,
-            notes: [
-                'booking_id' => (string) $booking->id,
-                'booking_no' => (string) $booking->booking_no,
-                'service_type' => 'self_drive',
-            ]
-        );
-
-        if (! ($result['status'] ?? false)) {
-            return $this->failure(
-                $result['message'] ?? 'Unable to create payment order.',
-                502
-            );
-        }
-
-        $gatewayOrderId = data_get($result, 'data.id');
-
-        $updates = [
-            'payment_method' => 'razorpay',
-            'payment_status' => 'pending',
-        ];
-
-        if (Schema::hasColumn('self_drive_bookings', 'razorpay_order_id')) {
-            $updates['razorpay_order_id'] = $gatewayOrderId;
-        } elseif ($gatewayOrderId) {
-            $updates['payment_reference'] = $gatewayOrderId;
-        }
-
-        $booking->forceFill($updates)->save();
-
-        return [
-            'status' => true,
-            'message' => 'Razorpay order created successfully.',
-            'code' => 200,
-            'data' => array_merge($result['data'] ?? [], [
-                'booking_id' => $booking->id,
-                'booking_no' => $booking->booking_no,
-                'payable_amount' => $amount,
-            ]),
-        ];
+        $request = \Illuminate\Http\Request::create('/payment/razorpay-order', 'POST', [
+            'booking_id' => $bookingId, 'booking_source' => 'self_drive', 'payment_type' => 'remaining',
+        ]);
+        $request->setUserResolver(fn () => $customer);
+        $response = app(\App\Http\Controllers\Api\V1\PaymentController::class)->razorpayOrder($request);
+        $result = $response->getData(true);
+        $result['code'] = $response->getStatusCode();
+        return $result;
     }
 
     public function verifyRazorpayPayment(int|string $bookingId, array $data): array
     {
-        $booking = $this->findBooking($bookingId);
-
-        if (! $booking) {
-            return $this->failure('Booking not found.', 404);
+        $customer = request()->user();
+        if (! $customer) {
+            return $this->failure('Unauthenticated.', 401);
         }
-
-        $orderId = (string) ($data['razorpay_order_id'] ?? $data['order_id'] ?? '');
-        $paymentId = (string) ($data['razorpay_payment_id'] ?? $data['payment_id'] ?? '');
-        $signature = (string) ($data['razorpay_signature'] ?? $data['signature'] ?? '');
-
-        if ($orderId === '' || $paymentId === '' || $signature === '') {
-            return $this->failure('Incomplete Razorpay payment data.', 422);
-        }
-
-        $verification = RazorpayService::verifyPayment($orderId, $paymentId, $signature);
-
-        if (! ($verification['status'] ?? false)) {
-            $this->notifyBookingEvent('self_drive_payment_failed', $booking, [
-                'reason' => $verification['message'] ?? 'Payment verification failed.',
-            ]);
-
-            return $this->failure(
-                $verification['message'] ?? 'Payment verification failed.',
-                422
-            );
-        }
-
-        try {
-            $booking = DB::transaction(function () use ($booking, $paymentId, $orderId): SelfDriveBooking {
-                $locked = SelfDriveBooking::query()->lockForUpdate()->findOrFail($booking->id);
-                $pendingAmount = max(0, (float) $locked->remaining_amount);
-                $newPaid = round((float) $locked->paid_amount + $pendingAmount, 2);
-
-                $updates = [
-                    'paid_amount' => $newPaid,
-                    'remaining_amount' => 0,
-                    'payment_status' => 'paid',
-                    'payment_method' => 'razorpay',
-                    'payment_reference' => $paymentId,
-                    'payment_completed_at' => now(),
-                ];
-
-                if (Schema::hasColumn('self_drive_bookings', 'razorpay_order_id')) {
-                    $updates['razorpay_order_id'] = $orderId;
-                }
-
-                if (Schema::hasColumn('self_drive_bookings', 'razorpay_payment_id')) {
-                    $updates['razorpay_payment_id'] = $paymentId;
-                }
-
-                $locked->forceFill($updates)->save();
-
-                return $locked->fresh(['vehicle', 'customer']);
-            }, 3);
-
-            $this->notifyBookingEvent('self_drive_payment_succeeded', $booking);
-
-            return [
-                'status' => true,
-                'message' => 'Payment verified successfully.',
-                'code' => 200,
-                'data' => $this->formatBooking($booking),
-            ];
-        } catch (Throwable $exception) {
-            return $this->failure(
-                'Payment was verified, but booking update failed. Please contact support.',
-                500,
-                $exception
-            );
-        }
+        $request = \Illuminate\Http\Request::create('/payment/verify', 'POST', array_merge($data, [
+            'booking_id' => $bookingId, 'booking_source' => 'self_drive',
+        ]));
+        $request->setUserResolver(fn () => $customer);
+        $response = app(\App\Http\Controllers\Api\V1\PaymentController::class)->verify($request);
+        $result = $response->getData(true);
+        $result['code'] = $response->getStatusCode();
+        return $result;
     }
 
     public function cancel(
@@ -751,15 +665,15 @@ class SelfDriveBookingService
             ? $paymentType
             : 'advance';
 
-        $method = strtolower(trim((string) ($data['payment_method'] ?? 'cash')));
-        $requestedPaid = $this->money($data['paid_amount'] ?? 0);
-        $paid = min($requestedPaid, $payableAmount);
-        $remaining = max(0, round($payableAmount - $paid, 2));
+        // A requested amount, reference or method is never proof of payment.
+        $method = 'razorpay';
+        $paid = 0.0;
+        $remaining = round($payableAmount, 2);
 
         return [
             'payment_type' => $paymentType,
             'payment_method' => $method,
-            'payment_reference' => $data['payment_reference'] ?? null,
+            'payment_reference' => null,
             'payment_status' => $remaining <= 0 && $paid > 0
                 ? 'paid'
                 : ($paid > 0 ? 'partial' : 'pending'),
@@ -980,6 +894,14 @@ class SelfDriveBookingService
         }
 
         return $data;
+    }
+
+    public function notifyVerifiedCreation(SelfDriveBooking $booking): void
+    {
+        $booking->loadMissing('customer');
+        if ($booking->customer && (float) $booking->paid_amount > 0) {
+            $this->afterBookingCreated($this->formatBooking($booking), $booking->customer, []);
+        }
     }
 
     private function afterBookingCreated(array $bookingData, User $customer, array $requestData): void
