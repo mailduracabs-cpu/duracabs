@@ -1,3 +1,4 @@
+<div data-footer-root-fix="true">
 {{-- App promotion banner above the website footer. Phone display is an illustrative preview. --}}
 <section class="dc-download-banner" aria-labelledby="dc-download-title">
     <div class="dc-download-inner">
@@ -247,3 +248,4 @@
     else init();
 })();
 </script>
+</div>
