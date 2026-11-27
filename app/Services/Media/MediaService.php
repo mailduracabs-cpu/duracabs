@@ -19,6 +19,66 @@ final class MediaService
     ) {
     }
 
+    /** Route app uploads through the same Media Library optimizer and usage tracking. */
+    public function uploadApplicationFile(
+        UploadedFile $file, MediaType $type, ?Model $owner, string $field,
+        string $module, array $options = [],
+    ): AppMedia {
+        $options['deduplicate'] = false; // Each legacy path has its own lifecycle.
+        $options['metadata'] = array_merge((array) ($options['metadata'] ?? []), [
+            'app_upload' => true,
+            'upload_owner_type' => $owner?->getMorphClass(),
+            'upload_owner_id' => $owner?->getKey(),
+            'upload_owner_field' => $field,
+        ]);
+        $media = null;
+        try {
+            return DB::transaction(function () use ($file, $type, $owner, $field, $module, $options, &$media) {
+                $media = $this->upload($file, $type, $module, $options);
+                if ($owner !== null && $owner->exists) {
+                    $this->attach($media, $owner, $field, 'original', ['source' => 'app_upload']);
+                }
+                return $media->refresh();
+            });
+        } catch (Throwable $error) {
+            // A DB rollback does not remove a filesystem write.
+            if ($media !== null) {
+                \Illuminate\Support\Facades\Storage::disk($media->disk)->delete($media->original_path);
+            }
+            throw $error;
+        }
+    }
+
+    /** Optimize first with the existing engine, then encrypt before the only disk write. */
+    public function uploadEncryptedKyc(UploadedFile $file, \App\Models\User $customer, string $slot): AppMedia
+    {
+        \App\Support\MediaFormats::inspect($file, false);
+        return $this->uploadApplicationFile($file, MediaType::Document, $customer,
+            'customer_kyc_'.$slot, 'customer-kyc-'.$slot, [
+                'disk' => 'local', 'is_public' => false, 'encrypt' => true,
+                'directory' => 'private/customer-kyc/'.$customer->id,
+                'name' => 'Customer '.$customer->id.' - '.str_replace('_', ' ', $slot),
+                'uploaded_by' => $customer->id,
+                'metadata' => ['customer_id' => $customer->id, 'document_slot' => $slot],
+            ]);
+    }
+
+    /** Retire only this upload's own usage; keep a file if another model still uses it. */
+    public function deleteApplicationFile(string $disk, string $path): bool
+    {
+        $media = AppMedia::withTrashed()->where('disk', $disk)->where('original_path', $path)->first();
+        if ($media === null) return \Illuminate\Support\Facades\Storage::disk($disk)->delete($path);
+        $metadata = (array) $media->metadata;
+        if (($metadata['app_upload'] ?? false) === true) {
+            $media->usages()->where('usable_type', $metadata['upload_owner_type'] ?? '')
+                ->where('usable_id', $metadata['upload_owner_id'] ?? 0)
+                ->where('field_name', $metadata['upload_owner_field'] ?? '')->delete();
+            $this->syncReferenceCount($media);
+            if ($media->hasReferences()) return true;
+        }
+        return app(MediaDeleteService::class)->delete($media, force: true);
+    }
+
     /**
      * Upload a media file or reuse an existing duplicate.
      *
@@ -33,10 +93,16 @@ final class MediaService
         ?string $module = null,
         array $options = [],
     ): AppMedia {
-        \App\Support\MediaFormats::inspect($file, $type->isDocument());
+        $format = \App\Support\MediaFormats::inspect($file, $type->isDocument());
         if ($type->isDocument()) {
             $options['is_public'] = false;
             $options['disk'] = config('dura-media.private_disk', 'local');
+        }
+        if (($options['encrypt'] ?? false) === true) {
+            if (!$type->isDocument() || !$format['image']) throw new RuntimeException('Encrypted KYC uploads must be document images.');
+            $options['disk'] = 'local';
+            $options['is_public'] = false;
+            $options['deduplicate'] = false;
         }
         $options['is_public'] ??= !$type->isDocument();
         $options['disk'] ??= $options['is_public'] ? 'public' : 'local';

@@ -24,7 +24,7 @@ class PartnerReturnCompletionService
         if ($booking->final_bill_generated_at && ($booking->return_completion_audit || $booking->return_admin_confirmed_at)) {
             $this->fail('Return and bill are already recorded. Refresh the booking.');
         }
-        if (! $admin && (! $booking->trip_start_datetime || $booking->start_km === null
+        if (! $admin && (! $booking->trip_start_datetime || ($booking->start_km === null && ! $booking->customer_pickup_required)
             || ! in_array($booking->status, ['running', 'return_pending'], true))) {
             $this->fail('Admin must confirm the missing pickup/return details for this booking.');
         }
@@ -74,7 +74,7 @@ class PartnerReturnCompletionService
             $start = Carbon::parse($data['started_at']);
             $booking->trip_start_datetime = $start;
         }
-        if ($booking->start_km === null && $admin && isset($data['start_km'])) {
+        if ($booking->start_km === null && ($admin || $booking->customer_pickup_required) && isset($data['start_km'])) {
             $booking->start_km = $data['start_km'];
         }
         if (! $start || $booking->start_km === null) {
@@ -129,6 +129,8 @@ class PartnerReturnCompletionService
     {
         unset($bill['confirmation']);
         $attributes = $booking->getAttributes();
+        // Table-only review aggregates are not part of the booking/payment version.
+        unset($attributes['trip_rating_average'], $attributes['trip_rating_count'], $attributes['trip_complaint_count']);
         ksort($attributes);
         ksort($data);
         ksort($bill);

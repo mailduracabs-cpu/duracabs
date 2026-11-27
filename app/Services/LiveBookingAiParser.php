@@ -56,16 +56,14 @@ final class LiveBookingAiParser
         if(!LiveBookingEvidenceValidator::eligible($text)){self::$reason=LiveBookingEvidenceValidator::phones($text)===[]?'missing_requester_phone':'incomplete_booking';return null;}
         $receipt=($receivedAt??Carbon::now('Asia/Kolkata'))->copy()->timezone('Asia/Kolkata');
         $schedule=LiveBookingEvidenceValidator::schedule($text,$receipt);
-        if($schedule===null){self::$reason='missing_or_ambiguous_schedule';return null;}
-        if($schedule->lt($receipt->copy()->startOfMinute())){self::$reason='expired_booking';return null;}
-        if(!LiveBookingEvidenceValidator::hasVehicleEvidence($text)){self::$reason='missing_car_type';return null;}
+
         $fingerprint=substr(hash('sha256',$text),0,16);
         try {
             $manager=app(AiManager::class);
             if(!$manager->isConfigured('gemini')){self::$reason='ai_not_configured';return null;}
             // Reuse across groups only for the same source text AND resolved pickup.
             // Every cache hit still passes source validation against its own receipt.
-            $key='live-booking-ai:v7:'.hash('sha256',$schedule->toIso8601String().'|'.mb_strtolower(LiveBookingEvidenceValidator::plain($text),'UTF-8'));
+            $key='live-booking-ai:v8:'.hash('sha256',($schedule?->toIso8601String() ?? 'unknown:'.$receipt->toIso8601String()).'|'.mb_strtolower(LiveBookingEvidenceValidator::plain($text),'UTF-8'));
             $cached=Cache::get($key);
             if(is_array($cached)){
                 $checked=LiveBookingEvidenceValidator::check($cached,$text,$receipt);

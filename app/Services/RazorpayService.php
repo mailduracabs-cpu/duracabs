@@ -84,7 +84,8 @@ class RazorpayService
         string $description,
         array $customer = [],
         array $notes = [],
-        string $currency = 'INR'
+        string $currency = 'INR',
+        ?int $expiresAt = null
     ): array {
         if ($amount <= 0) {
             return self::failure('Invalid Razorpay payment link amount.');
@@ -123,6 +124,10 @@ class RazorpayService
                 'reminder_enable' => false,
                 'notes' => self::sanitizeNotes($notes),
             ];
+
+            if ($expiresAt !== null) {
+                $payload['expire_by'] = $expiresAt;
+            }
 
             $customerPayload = [];
 
@@ -178,6 +183,69 @@ class RazorpayService
             );
         } catch (Throwable $e) {
             return self::exceptionFailure('Razorpay Payment Link Error', $e);
+        }
+    }
+
+    public static function fetchPaymentLink(string $id): array
+    {
+        try {
+            $credentials = self::credentials();
+            if (! $credentials['valid']) {
+                return self::failure($credentials['message']);
+            }
+            $response = self::client($credentials['key'], $credentials['secret'])
+                ->get(self::API_BASE_URL . '/payment_links/' . rawurlencode($id));
+            if (! $response->successful() || ! is_array($response->json())) {
+                return self::failure('Unable to fetch payment link.');
+            }
+
+            return self::success($response->json(), 'Payment link found.');
+        } catch (Throwable $e) {
+            return self::exceptionFailure('Razorpay Payment Link Lookup Error', $e);
+        }
+    }
+
+    public static function cancelPaymentLink(string $id): array
+    {
+        try {
+            $credentials = self::credentials();
+            if (! $credentials['valid']) {
+                return self::failure($credentials['message']);
+            }
+
+            $response = self::client($credentials['key'], $credentials['secret'])
+                ->post(self::API_BASE_URL . '/payment_links/' . rawurlencode($id) . '/cancel');
+            $data = $response->json();
+            if (! $response->successful() || ($data['id'] ?? null) !== $id || ($data['status'] ?? null) !== 'cancelled') {
+                return self::failure('Unable to cancel payment link.');
+            }
+
+            return self::success($data, 'Payment link cancelled.');
+        } catch (Throwable $e) {
+            return self::exceptionFailure('Razorpay Payment Link Cancellation Error', $e);
+        }
+    }
+
+    public static function findPaymentLink(string $reference): array
+    {
+        try {
+            $credentials = self::credentials();
+            if (! $credentials['valid']) {
+                return self::failure($credentials['message']);
+            }
+            $response = self::client($credentials['key'], $credentials['secret'])
+                ->get(self::API_BASE_URL . '/payment_links', ['reference_id' => $reference]);
+            if (! $response->successful() || ! is_array($response->json('payment_links'))) {
+                return self::failure('Unable to fetch payment link.');
+            }
+            foreach ($response->json('payment_links') as $link) {
+                if (($link['reference_id'] ?? null) === $reference) {
+                    return self::success($link, 'Payment link found.');
+                }
+            }
+            return self::success([], 'Payment link not found.');
+        } catch (Throwable $e) {
+            return self::exceptionFailure('Razorpay Payment Link Lookup Error', $e);
         }
     }
 
@@ -380,7 +448,8 @@ class RazorpayService
         string $paymentId,
         float $amount,
         string $reason = '',
-        array $notes = []
+        array $notes = [],
+        ?string $idempotencyKey = null
     ): array {
         $paymentId = trim($paymentId);
 
@@ -405,18 +474,20 @@ class RazorpayService
                 $refundNotes['reason'] = trim($reason);
             }
 
-            $response = Http::withBasicAuth($credentials['key'], $credentials['secret'])
-                ->acceptJson()->asJson()->connectTimeout(10)->timeout(30)
-                // One refund attempt. An uncertain timeout requires reconciliation, not a second POST.
-                ->post(
+            $request = Http::withBasicAuth($credentials['key'], $credentials['secret'])
+                ->acceptJson()->asJson()->connectTimeout(10)->timeout(30);
+            $payload = ['amount' => self::toPaise($amount), 'notes' => self::sanitizeNotes($refundNotes)];
+            if ($idempotencyKey !== null) {
+                $request->withHeaders(['X-Refund-Idempotency' => $idempotencyKey]);
+                $payload['receipt'] = $idempotencyKey;
+            }
+
+            $response = $request->post(
                 self::API_BASE_URL
                 . '/payments/'
                 . rawurlencode($paymentId)
                 . '/refund',
-                [
-                    'amount' => self::toPaise($amount),
-                    'notes' => self::sanitizeNotes($refundNotes),
-                ]
+                $payload
             );
 
             if (! $response->successful()) {

@@ -23,7 +23,7 @@ class MapsService
 
     private static function apiKey(): ?string
     {
-        $key = config('services.google.maps_key')
+        $key = config('services.google_maps.key')
             ?: env('GOOGLE_MAPS_API_KEY')
             ?: env('GOOGLE_MAP_KEY');
 
@@ -137,7 +137,7 @@ class MapsService
         ];
     }
 
-    public static function placeAutocomplete(string $keyword): array
+    public static function placeAutocomplete(string $keyword, bool $citiesOnly = true): array
     {
         $key = self::apiKey();
         $keyword = trim(preg_replace('/\s+/', ' ', $keyword) ?? $keyword);
@@ -154,13 +154,13 @@ class MapsService
             ];
         }
 
-        $cacheKey = self::cacheKey('autocomplete', [$keyword, 'country:in', '(cities)']);
+        $cacheKey = self::cacheKey('autocomplete', [$keyword, 'country:in', $citiesOnly ? '(cities)' : 'all_places']);
 
-        return Cache::remember($cacheKey, self::AUTOCOMPLETE_CACHE_SECONDS, static function () use ($key, $keyword): array {
+        return Cache::remember($cacheKey, self::AUTOCOMPLETE_CACHE_SECONDS, static function () use ($key, $keyword, $citiesOnly): array {
             $result = self::request('/place/autocomplete/json', [
                 'input' => $keyword,
                 'components' => 'country:in',
-                'types' => '(cities)',
+                ...($citiesOnly ? ['types' => '(cities)'] : []),
                 'language' => 'en',
                 'key' => $key,
             ], 'place autocomplete');

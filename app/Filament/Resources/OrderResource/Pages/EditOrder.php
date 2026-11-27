@@ -432,6 +432,8 @@ class EditOrder extends EditRecord
     protected function getHeaderActions(): array
     {
         return [
+            \App\Filament\Actions\PostToTaxiSathi::page(),
+
             Actions\ViewAction::make()
                 ->label('View Booking'),
 
@@ -896,6 +898,16 @@ class EditOrder extends EditRecord
         string $customerMobile
     ): void {
         $remainingAmount = $this->remainingPaymentAmount();
+        $link = null;
+        if (\App\Services\StaffBookingPayments::manages($this->record->id)) {
+            $active = \Illuminate\Support\Facades\DB::table('staff_booking_payment_links')
+                ->where('order_id', $this->record->id)->where('status', 'created')->first();
+            if (! $active?->url) {
+                return;
+            }
+            $link = $active->url;
+            $remainingAmount = $active->amount / 100;
+        }
 
         if ($remainingAmount <= 0) {
             return;
@@ -921,7 +933,7 @@ class EditOrder extends EditRecord
                         '.',
                         ''
                     ),
-                    $this->paymentLink(),
+                    $link ?? $this->paymentLink(),
                 ]
             );
 

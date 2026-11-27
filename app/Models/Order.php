@@ -3,11 +3,35 @@
 namespace App\Models;
 
 use App\Services\WhatsAppService;
+use Carbon\Carbon;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 
 class Order extends Model
 {
+    public function scopeBlockingRentalPeriod(Builder $query, Carbon $start, Carbon $end): Builder
+    {
+
+        // Two-hour preparation buffer between rentals.
+        $start = $start->copy()->subHours(2);
+        $end = $end->copy()->addHours(2);
+
+        return $query->where('ride_type', 'self_drive')
+            ->whereNotIn('status', ['cancelled', 'canceled', 'refund', 'refunded', 'failed', 'rejected'])
+            ->where(fn (Builder $query) => $query->where('date', '<', $end->toDateString())
+                ->orWhere(fn (Builder $query) => $query->where('date', $end->toDateString())
+                    ->where('time', '<', $end->format('H:i:s'))))
+            ->where(fn (Builder $query) => $query->where('dateTo', '>', $start->toDateString())
+                ->orWhere(fn (Builder $query) => $query->where('dateTo', $start->toDateString())
+                    ->where('endTime', '>', $start->format('H:i:s'))));
+    }
+
+    public function staffCreation(): \Illuminate\Database\Eloquent\Relations\HasOne
+    {
+        return $this->hasOne(StaffBookingCreation::class, 'order_id');
+    }
+
     use HasFactory;
 
     protected $casts = [
@@ -211,6 +235,9 @@ public function transporter()
         });
 
         static::created(function ($order) {
+            if (data_get($order->extraOptions, 'booking_source') === 'staff_app') {
+                return; // Staff bookings send the approved template after the transaction commits.
+            }
             // Send WhatsApp message to user when order is created
             if ($order->user_id && $order->user && $order->user->mobile) {
                 $message = "🙏 *Thank You for Choosing Dura Cabs!*\n\n";

@@ -14,6 +14,8 @@ final class LiveBookingEvidenceValidator
         $text=str_replace(['*','_','~'],' ',strip_tags($text));
         // Emoji presentation selectors are not Hindi vowel/combining marks.
         $text=(string)preg_replace('/[\x{FE0E}\x{FE0F}]/u','',$text);
+        // Driver-style clock: 11..am, 11...pm -> 11 am, 11 pm.
+        $text=(string)preg_replace('/(?<!\\d)(\\d{1,2})\\s*\\.{2,}\\s*(am|pm)\\b/iu','$1 $2',$text);
         // Request is requirement shorthand, including repeated WhatsApp headings.
         $text=(string)preg_replace('/\brequests?(?:\s+requests?)*\b/iu','Required',$text);
         $text=(string)preg_replace('/\b([ap])\s*\.\s*m\.?(?!\p{L})/iu','$1m',$text);
@@ -70,8 +72,9 @@ final class LiveBookingEvidenceValidator
         $text=self::plain($text);
         if($text===''||strlen($text)>5000||self::availabilityOnly($text))return false;
         return self::strongRequest($text)
-            ||(bool)preg_match('/\b(?:booking|pick\s*up|drop)\b|ड्रॉप|पिकअप/iu',$text)
-            ||(self::hasRouteEvidence($text)&&self::hasVehicleEvidence($text));
+            ||(bool)preg_match('/\b(?:booking|pick\s*up|drop|raq|req|requ|rikwayar)\b|ड्रॉप|पिकअप/iu',$text)
+            ||(self::hasRouteEvidence($text)&&self::hasVehicleEvidence($text))
+            ||(self::hasRouteEvidence($text)&&self::hasClockEvidence($text)&&self::phones($text)!==[]);
     }
 
     public static function eligible(string $text): bool
@@ -139,7 +142,7 @@ final class LiveBookingEvidenceValidator
         $types = [
             'Innova Hycross'=>['innova hycross','hycross'], 'Innova Crysta'=>['innova crysta','crysta'],
             'Force Urbania'=>['force urbania','urbania'], 'Kia Carens'=>['kia carens','carens','carance'],
-            'Sedan'=>['sedan','sadan','saden','small car','mini car','small cab','aura','छोटी गाड़ी','छोटी गाड़ी','छोटी कार'],
+            'Sedan'=>['sedan','sadan','saden','sidan','small car','mini car','small cab','aura','छोटी गाड़ी','छोटी गाड़ी','छोटी कार'],
             'SUV'=>['suv'], 'Hatchback'=>['hatchback'], 'Dzire'=>['dzire','dezire','desire','disire','dzaar','डिजायर','डिज़ायर'],
             'Swift'=>['swift'], 'Etios'=>['etios'], 'Ertiga'=>['ertiga','artiga','आर्टिगा','एर्टिगा','अर्टिगा'],
             'Innova'=>['innova'], 'Tempo Traveller'=>['tempo traveller'], 'Traveller'=>['traveller'], 'Bus'=>['bus'],
@@ -255,13 +258,24 @@ final class LiveBookingEvidenceValidator
         if($pickup->format('Y-m-d H:i')!==$expected->format('Y-m-d H:i'))return $reject('schedule_not_supported_by_message');
         $return=null;
         if($trip==='round_trip'&&!preg_match('/same[ \t-]*day|उसी\s+दिन/iu',$source)){
-            if(!is_string($candidate['return_at']??null)||!preg_match('/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/',$candidate['return_at']))return $reject('missing_return_at');
-            try{$return=Carbon::parse($candidate['return_at'],'Asia/Kolkata')->timezone('Asia/Kolkata');}catch(\Throwable){return $reject('invalid_return_at');}
             preg_match_all('/(?<!\d)(\d{1,2})[\/\-.=](\d{1,2})(?:[\/\-.=](\d{2,4}))?(?!\d)/u',$source,$dates,PREG_SET_ORDER);
-            if(count($dates)<2)return $reject('return_date_not_in_message');
-            $d=$dates[1];$y=isset($d[3])?(int)$d[3]:(int)$receipt->format('Y');if($y<100)$y+=2000;
-            if(!checkdate((int)$d[2],(int)$d[1],$y)||$return->format('Y-m-d')!==sprintf('%04d-%02d-%02d',$y,(int)$d[2],(int)$d[1])||!$return->gt($expected))return $reject('return_date_not_in_message');
+            if(count($dates)>=2){
+                if(!is_string($candidate['return_at']??null))return $reject('missing_return_at');
+                try{
+                    $return=Carbon::parse($candidate['return_at'],'Asia/Kolkata')->timezone('Asia/Kolkata');
+                }catch(\Throwable){return $reject('invalid_return_at');}
+                $d=$dates[1];
+                $y=isset($d[3])?(int)$d[3]:(int)$receipt->format('Y');
+                if($y<100)$y+=2000;
+                if(!checkdate((int)$d[2],(int)$d[1],$y)
+                    ||$return->format('Y-m-d')!==sprintf('%04d-%02d-%02d',$y,(int)$d[2],(int)$d[1])
+                    ||!$return->gt($expected))
+                    return $reject('return_date_not_in_message');
+            }elseif(!empty($candidate['return_at'])){
+                return $reject('return_date_not_in_message');
+            }
         }
+
         $data=['from_city'=>$from,'to_city'=>$to,'car_type'=>$car,'trip_type'=>$trip,'pickup_at'=>$expected->toDateTimeString(),'return_at'=>$return?->toDateTimeString(),'requester_phone'=>$phone];
         // These are only supplied by the rule parser; the AI schema never returns them.
         foreach(['booking_amount','extra_distance_km','extra_requirements'] as $key)if(array_key_exists($key,$candidate))$data[$key]=$candidate[$key];

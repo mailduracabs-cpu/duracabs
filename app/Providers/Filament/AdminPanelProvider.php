@@ -29,6 +29,8 @@ class AdminPanelProvider extends PanelProvider
             ->path('admin')
             ->login()
             ->authGuard('admin')
+            // DuraCabs admin mobile layout v1: plain assets, no Vite build required.
+            ->renderHook('panels::head.end', fn () => view('filament.mobile.assets'))
             ->colors([
                 'primary' => Color::Amber,
             ])

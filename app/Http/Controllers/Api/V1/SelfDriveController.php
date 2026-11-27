@@ -201,7 +201,6 @@ class SelfDriveController extends BaseApiController
             'end_time' => 'required_without:end_datetime',
             'start_datetime' => 'nullable|date',
             'end_datetime' => 'nullable|date|after:start_datetime',
-            'exclude_booking_id' => 'nullable|integer|exists:self_drive_bookings,id',
         ]);
 
         if ($validator->fails()) {
@@ -744,6 +743,13 @@ class SelfDriveController extends BaseApiController
      * Stream a document only to the authenticated owner of this booking.
      * Vehicle files retain the pickup OTP/registration unlock requirement.
      */
+    private const PROFILE_DOCUMENT_SLOTS = [
+        'aadhaar_front' => 'masked_aadhaar',
+        'aadhaar_back' => 'aadhaar_back',
+        'driving_licence_front' => 'licence_front',
+        'driving_licence_back' => 'licence_back',
+    ];
+
     public function vehicleDocument(Request $request, $bookingId, string $type)
     {
         $customer = $request->user();
@@ -780,6 +786,13 @@ class SelfDriveController extends BaseApiController
             return $this->error('Vehicle not found', 404);
         }
 
+        if (! $isVehicle && $request->query('source') !== 'trip') {
+            $slot = self::PROFILE_DOCUMENT_SLOTS[$type] ?? null;
+            if ($slot !== null && isset(CustomerKycController::manualPhotos($customer)[$slot])) {
+                return CustomerKycController::manualPhotoResponse($customer, $slot);
+            }
+        }
+
         $path = $this->documentPath($type, $customer, $vehicle);
         if (blank($path)) {
             return $this->error('Document not available', 404);
@@ -808,8 +821,8 @@ class SelfDriveController extends BaseApiController
 
     private function vehicleDocumentsUnlocked(object $booking): bool
     {
-        return ! empty($booking->pickup_otp_verified_at)
-            || ! empty($booking->registration_unlocked_at);
+        return $booking instanceof \App\Models\SelfDriveBooking
+            && \App\Services\CustomerSelfDriveHandover::documentsUnlocked($booking);
     }
 
     private function documentPath(string $type, ?User $customer, ?Vehicle $vehicle): ?string
@@ -897,7 +910,7 @@ class SelfDriveController extends BaseApiController
         }
         // Admin Rental Total includes GST; total_amount is the original/base rate.
         // Reading the booking must never recalculate or mutate payment records.
-        $rent = round((float) ($booking->final_amount ?? $booking->total_amount ?? 0), 2);
+        $rent = $booking->effectiveRentalAmount();
         $deposit = round((float) ($booking->security_deposit ?? 0), 2);
         $data['final_amount'] = $rent;
         $data['estimated_amount'] = $rent;
@@ -956,10 +969,15 @@ class SelfDriveController extends BaseApiController
         $vehicle = Vehicle::find($booking->vehicle_id);
         $unlocked = $this->vehicleDocumentsUnlocked($booking);
         $identity = [];
+        $profilePhotos = CustomerKycController::manualPhotos($customer);
         foreach (['aadhaar_front', 'aadhaar_back', 'driving_licence_front', 'driving_licence_back'] as $type) {
-            $available = filled($this->documentPath($type, $customer, $vehicle));
+            $profileSlot = self::PROFILE_DOCUMENT_SLOTS[$type] ?? null;
+            $fromProfile = $profileSlot !== null && isset($profilePhotos[$profileSlot]);
+            $tripAvailable = filled($this->documentPath($type, $customer, $vehicle));
+            $available = $fromProfile || $tripAvailable;
             $identity[$type] = [
                 'available' => $available,
+                'source' => $fromProfile ? 'profile_kyc' : 'trip',
                 'url' => $available ? $this->bookingDocumentUrl($booking, $type) : null,
             ];
         }
@@ -971,7 +989,26 @@ class SelfDriveController extends BaseApiController
                 'locked' => ! $unlocked,
                 'url' => $available && $unlocked ? $this->bookingDocumentUrl($booking, $type) : null,
             ];
+            if ($fromProfile && $tripAvailable) {
+                $identity['trip_'.$type] = [
+                    'available' => true,
+                    'source' => 'trip',
+                    'url' => $this->bookingDocumentUrl($booking, $type).'?source=trip',
+                ];
+            }
         }
+        // Match the existing SelfDriveBookingChatController authorization.
+        // Never expose chat/call for an ineligible booking.
+        $canContactVendor = \App\Services\CustomerSelfDriveHandover::canChat(
+            $booking,
+            $customer
+        ) && (int) ($booking->transporter?->user_id ?? 0) > 0
+          && (int) $booking->transporter->user_id !== (int) $customer->id;
+
+        $data['chat_available'] = $canContactVendor;
+        $data['call_available'] = $canContactVendor
+            && \App\Services\SelfDriveVoiceCall::configured();
+
         $data['customer_documents'] = $identity;
         $data['vehicle_documents'] = $vehicleDocuments;
         $data['aadhaar_number'] = $customer->aadhar_number ?? $customer->aadhaar_number;
@@ -1051,7 +1088,92 @@ class SelfDriveController extends BaseApiController
 
     public function pickupUpload(Request $request)
     {
-        return $this->inspectionUpload($request, true);
+        
+        $rules = [
+            'booking_id' => 'required',
+            'pickup_km' => 'nullable|numeric|min:0',
+            'photos' => 'required|array',
+        ];
+
+        foreach (\App\Services\CustomerSelfDriveHandover::PHOTOS as $slot) {
+            $rules['photos.'.$slot] = 'required|image|mimes:jpg,jpeg,png,webp|max:25600';
+        }
+
+        $request->validate($rules);
+
+        $customer = $request->user();
+        abort_unless($customer, 401);
+
+        $booking = $this->bookingRow($request->booking_id);
+        abort_unless($booking, 404);
+        abort_unless((int) $booking->customer_id === (int) $customer->id, 403);
+
+        $result = DB::transaction(function () use ($booking, $request, $customer) {
+
+            $booking = SelfDriveBooking::query()
+                ->lockForUpdate()
+                ->findOrFail($booking->id);
+
+            abort_unless((int) $booking->customer_id === (int) $customer->id, 403);
+
+            if ($booking->isRunning()) {
+                return ['booking_id' => $booking->id, 'booking_status' => 'running', 'trip_started' => true];
+            }
+
+            abort_unless(
+                \App\Services\CustomerSelfDriveHandover::canPickup($booking, $customer),
+                422,
+                'Booking is not eligible for pickup yet.'
+            );
+
+            $images = [];
+            $mediaService = app(MediaService::class);
+
+            foreach (\App\Services\CustomerSelfDriveHandover::PHOTOS as $slot) {
+                $media = $mediaService->uploadAndAttach(
+                    file: $request->file('photos.'.$slot),
+                    type: MediaType::Other,
+                    usable: $booking,
+                    fieldName: 'pickup_images',
+                    module: 'self-drive-pickup',
+                    options: [
+                        'disk' => 'public',
+                        'is_public' => true,
+                        'deduplicate' => false,
+                        'usage_metadata' => [
+                            'booking_id' => $booking->id,
+                            'inspection_type' => 'pickup',
+                            'slot' => $slot,
+                        ],
+                    ],
+                );
+
+                $images[] = $media->storedPath();
+            }
+
+            DB::table('self_drive_bookings')
+                ->where('id', $booking->id)
+                ->update([
+                    'pickup_images' => json_encode($images),
+                    'start_km' => $request->pickup_km,
+                    'trip_start_datetime' => now(),
+                    'booking_status' => 'running',
+                    'status' => 'running',
+                    'updated_at' => now(),
+                ]);
+
+            return [
+                'booking_id' => $booking->id,
+                'booking_status' => 'running',
+                'status' => 'running',
+                'trip_started' => true,
+                'pickup_images_uploaded' => true,
+                'images' => $images,
+            ];
+        });
+
+        return $this->success($result, 'Pickup photos uploaded successfully. Trip started.');
+
     }
 
     public function dropUpload(Request $request)
@@ -1183,7 +1305,7 @@ class SelfDriveController extends BaseApiController
         abort_unless($request->user(), 401);
         $data = $request->validate(['booking_id' => 'required|integer|min:1']);
         $booking = \Illuminate\Support\Facades\DB::table('self_drive_bookings')->find($data['booking_id']);
-        abort_unless($booking && ((int) $booking->customer_id === (int) $request->user()->id || $request->user()->canUseAdminLogin()), 404);
+        abort_unless($booking && ((int) $booking->customer_id === (int) $request->user()->id || (!\App\Services\CustomerAppAccess::restricted($request->user()->currentAccessToken()) && $request->user()->canUseAdminLogin())), 404);
         $report = \Illuminate\Support\Facades\DB::table('self_drive_damage_reports')->where('booking_id', $booking->id)->orderByDesc('id')->first();
         return $this->success([
             'booking_id' => $booking->id,
@@ -1251,11 +1373,13 @@ class SelfDriveController extends BaseApiController
             return $this->error('Customer not found', 404);
         }
 
-        if (blank($customer->$numberColumn) && blank($request->document_number)) {
-            return $this->error('Document number is required on first upload', 422);
-        }
-
-        $path = $request->file($fileField)->store('self-drive/customer-documents/' . $customer->id, 'public');
+        $media = app(MediaService::class)->uploadApplicationFile(
+            $request->file($fileField), MediaType::Document, $customer,
+            $request->side === 'front' ? $frontColumn : $backColumn, 'customer-trip-kyc', [
+                'directory' => 'self-drive/private-kyc/'.$customer->id,
+                'uploaded_by' => $customer->id,
+            ]);
+        $path = $media->storedPath();
         $imageColumn = $request->side === 'front' ? $frontColumn : $backColumn;
         $updates = [$imageColumn => $path];
 
@@ -1307,12 +1431,11 @@ class SelfDriveController extends BaseApiController
 
     private function isAvailable(int $vehicleId, Carbon $start, Carbon $end): bool
     {
-        return ! DB::table('self_drive_bookings')
-            ->where('vehicle_id', $vehicleId)
-            ->whereNotIn('status', ['cancelled', 'completed'])
-            ->where('start_datetime', '<', $end)
-            ->where('end_datetime', '>', $start)
-            ->exists();
+        return $this->availabilityService->isAvailable(
+            $vehicleId,
+            $start,
+            $end
+        );
     }
 
     private function vehicleData(
@@ -1390,7 +1513,7 @@ class SelfDriveController extends BaseApiController
 
         $hourlyPrice = (float) ($booking->hourly_price ?? 0);
         $bookedHours = (int) ($booking->booked_hours ?? 0);
-        $rent = (float) ($booking->final_amount ?? $booking->total_amount ?? 0);
+        $rent = $booking->effectiveRentalAmount();
         $deposit = (float) ($booking->security_deposit ?? 0);
         $fullAmount = round($rent + $deposit, 2);
         $paidAmount = (float) ($booking->paid_amount ?? 0);
@@ -1456,7 +1579,7 @@ class SelfDriveController extends BaseApiController
             'payment_method' => $booking->payment_method,
             'paid_amount' => $paidAmount,
             'remaining_amount' => $remainingAmount,
-            'final_amount' => (float) ($booking->final_amount ?? 0),
+            'final_amount' => $rent,
             'balance_due' => (float) ($booking->balance_due ?? 0),
 
             'next_required_step' => $customer?->isKycApproved()
@@ -1651,7 +1774,7 @@ class SelfDriveController extends BaseApiController
             return null;
         }
 
-        return SelfDriveBooking::query()
+        $row = SelfDriveBooking::query()
             ->where(function ($query) use ($bookingId): void {
                 if (is_numeric($bookingId)) {
                     $query->whereKey((int) $bookingId);
@@ -1660,6 +1783,10 @@ class SelfDriveController extends BaseApiController
                 $query->orWhere('booking_no', (string) $bookingId);
             })
             ->first();
+        $actor = auth()->user();
+        if ($actor && \App\Services\CustomerAppAccess::restricted($actor->currentAccessToken())
+            && $row && (int) $row->customer_id !== (int) $actor->id) return null;
+        return $row;
     }
 
     private function vehicleName(Vehicle $vehicle): string

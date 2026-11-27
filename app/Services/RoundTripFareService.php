@@ -3,20 +3,12 @@
 namespace App\Services;
 
 use App\Models\Category;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 
 class RoundTripFareService
 {
     private const MIN_KM_PER_DAY = 300;
-
-    private static function apiKey(): ?string
-    {
-        return env('GOOGLE_MAPS_API_KEY')
-            ?: env('GOOGLE_MAP_KEY')
-            ?: config('services.google.maps_key');
-    }
 
     public static function estimate(array $data): array
     {
@@ -54,18 +46,24 @@ class RoundTripFareService
         $inclusive = round($billable * 3, 2);
         $normal = round(($base + $driver) * $quantity, 2);
         $all = round(($base + $inclusive) * $quantity, 2);
-        $total = $fareType === 'all_inclusive' ? $all : $normal;
+        $normalGst = round($normal * 0.05, 2);
+        $allGst = round($all * 0.05, 2);
+        $normalWithGst = round($normal + $normalGst, 2);
+        $allWithGst = round($all + $allGst, 2);
+        $subtotal = $fareType === 'all_inclusive' ? $all : $normal;
+        $gst = $fareType === 'all_inclusive' ? $allGst : $normalGst;
+        $total = round($subtotal + $gst, 2);
         $breakup = [
             'base_fare' => round($base * $quantity, 2), 'vehicle_fare' => round($base * $quantity, 2),
             'driver_total' => $fareType === 'normal' ? round($driver * $quantity, 2) : 0,
             'driver_allowance' => round($driver * $quantity, 2),
             'all_inclusive_charge' => $fareType === 'all_inclusive' ? round($inclusive * $quantity, 2) : 0,
             'all_inclusive_rate' => 3, 'fare_type' => $fareType,
-            'normal_total' => $normal, 'all_inclusive_total' => $all, 'grand_total' => $total,
+            'normal_total' => $normalWithGst, 'all_inclusive_total' => $allWithGst, 'subtotal' => $subtotal, 'grand_total' => $total,
             'total_km' => $totalKm, 'minimum_km' => $minimum, 'billable_km' => $billable,
             'minimum_km_per_day' => $perDay, 'trip_days' => $days, 'quantity' => $quantity,
             'km_charge' => (float) $category->km_charge, 'driver_charge_per_day' => (float) ($category->driver_charge ?? 0),
-            'gst_included' => true, 'gst_amount' => 0, 'parking_policy' => 'extra_as_actual',
+            'gst_included' => false, 'gst_percent' => 5, 'gst_amount' => $gst, 'parking_policy' => $fareType === 'all_inclusive' ? 'included' : 'extra_as_actual',
             'toll_included' => $fareType === 'all_inclusive', 'state_tax_included' => $fareType === 'all_inclusive',
         ];
         return array_merge($breakup, [
@@ -123,74 +121,26 @@ class RoundTripFareService
 
     private static function calculateGoogleRoute(array $locations): array
     {
-        $key = self::apiKey();
-
-        if (!$key) {
-            return [
-                'status' => false,
-                'message' => 'Google Maps API key missing.',
-            ];
-        }
-
         $totalMeters = 0;
         $totalSeconds = 0;
 
         for ($i = 0; $i < count($locations) - 1; $i++) {
-            $origin = self::locationText($locations[$i]);
-            $destination = self::locationText($locations[$i + 1]);
-
-            if ($origin === '' || $destination === '') {
-                return [
-                    'status' => false,
-                    'message' => 'Invalid route location.',
-                ];
+            $result = MapsService::distance(
+                self::locationText($locations[$i]),
+                self::locationText($locations[$i + 1])
+            );
+            if (!($result['status'] ?? false)) {
+                return ['status' => false, 'message' => $result['message'] ?? 'Unable to verify route distance.'];
             }
 
-            try {
-                $response = Http::timeout(25)->get(
-                    'https://maps.googleapis.com/maps/api/distancematrix/json',
-                    [
-                        'origins' => $origin,
-                        'destinations' => $destination,
-                        'units' => 'metric',
-                        'key' => $key,
-                    ]
-                );
-
-                $json = $response->json();
-
-                if (($json['status'] ?? '') !== 'OK') {
-                    return [
-                        'status' => false,
-                        'message' => $json['error_message'] ?? ($json['status'] ?? 'Google distance error.'),
-                        'data' => $json,
-                    ];
-                }
-
-                $element = $json['rows'][0]['elements'][0] ?? null;
-
-                if (!$element || ($element['status'] ?? '') !== 'OK') {
-                    return [
-                        'status' => false,
-                        'message' => $element['status'] ?? 'Route distance not found.',
-                        'data' => $json,
-                    ];
-                }
-
-                $totalMeters += (int) ($element['distance']['value'] ?? 0);
-                $totalSeconds += (int) ($element['duration']['value'] ?? 0);
-            } catch (\Throwable $e) {
-                Log::error('Round Trip Google Distance Error', [
-                    'error_type' => get_class($e),
-                    'origin' => $origin,
-                    'destination' => $destination,
-                ]);
-
-                return [
-                    'status' => false,
-                    'message' => 'Unable to verify route distance. Please retry.',
-                ];
+            $leg = data_get($result, 'data.rows.0.elements.0', []);
+            $meters = data_get($leg, 'distance.value');
+            if (($leg['status'] ?? null) !== 'OK' || !is_numeric($meters)) {
+                return ['status' => false, 'message' => 'Google could not calculate this route leg.'];
             }
+
+            $totalMeters += (int) $meters;
+            $totalSeconds += (int) data_get($leg, 'duration.value', 0);
         }
 
         return [

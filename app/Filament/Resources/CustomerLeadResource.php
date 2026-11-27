@@ -591,6 +591,7 @@ class CustomerLeadResource extends Resource
                 Tables\Actions\ViewAction::make(),
 
                 Tables\Actions\EditAction::make(),
+                \App\Filament\StaffActivityActions::inquiry(),
 
                 Action::make('call')
                     ->label('Call')
@@ -683,7 +684,7 @@ class CustomerLeadResource extends Resource
                             CustomerSearchActivity $record,
                             array $data
                         ): void {
-                            $record->update([
+                            \App\Services\StaffInquiryFollowUps::update($record, auth()->user(), [
                                 'lead_status' =>
                                     CustomerSearchActivity::LEAD_FOLLOW_UP,
                                 'follow_up_at' => $data['follow_up_at'],

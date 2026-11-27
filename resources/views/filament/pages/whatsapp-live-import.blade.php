@@ -8,7 +8,7 @@
 
             <div class="mt-4 flex flex-wrap gap-3">
                 <a
-                    href="http://127.0.0.1:3210"
+                    href="https://www.duracabs.com/whatsapp-bridge/"
                     target="_blank"
                     rel="noopener noreferrer"
                     class="fi-btn fi-btn-size-md relative inline-grid grid-flow-col items-center justify-center gap-1.5 rounded-lg bg-primary-600 px-3 py-2 text-sm font-semibold text-white shadow-sm outline-none transition duration-75 hover:bg-primary-500"
@@ -17,18 +17,26 @@
                 </a>
                 <button
                     type="button"
-                    onclick="document.getElementById('whatsapp-bridge-frame').src = 'http://127.0.0.1:3210?refresh=' + Date.now()"
+                    onclick="document.getElementById('whatsapp-bridge-frame').src = 'https://www.duracabs.com/whatsapp-bridge/?refresh=' + Date.now()"
                     class="fi-btn fi-btn-size-md relative inline-grid grid-flow-col items-center justify-center gap-1.5 rounded-lg bg-gray-100 px-3 py-2 text-sm font-semibold text-gray-950 shadow-sm outline-none transition duration-75 hover:bg-gray-200 dark:bg-white/10 dark:text-white dark:hover:bg-white/20"
                 >
                     Refresh status
                 </button>
+                <a
+                    href="https://www.duracabs.com/whatsapp-bridge/maintenance"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="fi-btn fi-btn-size-md relative inline-grid grid-flow-col items-center justify-center gap-1.5 rounded-lg bg-gray-100 px-3 py-2 text-sm font-semibold text-gray-950 shadow-sm outline-none transition duration-75 hover:bg-gray-200 dark:bg-white/10 dark:text-white dark:hover:bg-white/20"
+                >
+                    🛠️ Maintenance
+                </a>
             </div>
         </div>
 
         <div class="overflow-hidden rounded-xl bg-white shadow-sm ring-1 ring-gray-950/5 dark:bg-gray-900 dark:ring-white/10">
             <iframe
                 id="whatsapp-bridge-frame"
-                src="http://127.0.0.1:3210"
+                src="https://www.duracabs.com/whatsapp-bridge/"
                 title="WhatsApp Live Import"
                 class="h-[760px] w-full border-0"
                 loading="lazy"

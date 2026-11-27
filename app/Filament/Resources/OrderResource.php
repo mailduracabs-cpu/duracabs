@@ -956,6 +956,12 @@ class OrderResource extends Resource
         return $table
             ->defaultSort('id', 'desc')
             ->columns([
+                Tables\Columns\TextColumn::make('staffCreation.staff_name')
+                    ->label('Created by staff')
+                    ->description(fn ($record) => $record->staffCreation ? 'Staff #'.$record->staffCreation->staff_id : null)
+                    ->searchable()
+                    ->visible(fn () => auth()->user()?->isAdmin() === true),
+
                 Tables\Columns\TextColumn::make('booking_number')
                     ->label('Booking')
                     ->state(fn (Order $record): string =>
@@ -1210,9 +1216,11 @@ class OrderResource extends Resource
                     ->options(static::statusOptions()),
             ])
             ->actions([
+                \App\Filament\Actions\PostToTaxiSathi::table(),
                 Tables\Actions\ActionGroup::make([
                     Tables\Actions\ViewAction::make(),
                     Tables\Actions\EditAction::make(),
+                    \App\Filament\StaffActivityActions::booking(),
 
                     Tables\Actions\Action::make('secure_booking_view')
                         ->label('Secure View')

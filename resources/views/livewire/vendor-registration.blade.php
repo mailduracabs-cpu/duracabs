@@ -12,7 +12,7 @@
                         </h1>
 
                         <p class="mt-2 text-sm text-gray-600 dark:text-gray-400">
-                            Join Dura Cabs as Host, Vendor, or Both.
+                            Join Dura Cabs as a Host or Vendor.
                         </p>
                     </div>
 
@@ -29,7 +29,7 @@
                                     class="py-3 px-4 block w-full border border-gray-200 rounded-lg text-sm focus:border-blue-500 focus:ring-blue-500 dark:bg-slate-900 dark:border-gray-700 dark:text-gray-400">
                                     <option value="host">Host (Self Drive)</option>
                                     <option value="vendor">Vendor (With Driver)</option>
-                                    <option value="both">Host + Vendor</option>
+                                    
                                 </select>
 
                                 @error('partnerType')
@@ -71,20 +71,16 @@
                                     Enter OTP
                                 </label>
 
-                                <input type="number" wire:model="otp"
+                                <input type="text" inputmode="numeric" maxlength="4" wire:model="otp"
                                     class="py-3 px-4 block w-full border border-gray-200 rounded-lg text-sm text-center tracking-widest focus:border-blue-500 focus:ring-blue-500 dark:bg-slate-900 dark:border-gray-700 dark:text-gray-400"
-                                    placeholder="6 digit OTP">
+                                    placeholder="4 digit OTP">
 
                                 @error('otp')
                                     <p class="text-xs text-red-600 mt-2">{{ $message }}</p>
                                 @enderror
                             </div>
 
-                            @if ($generatedOtp)
-                                <p class="mt-3 text-xs text-gray-500 text-center">
-                                    Testing OTP: <strong>{{ $generatedOtp }}</strong>
-                                </p>
-                            @endif
+                            
 
                             <button type="submit"
                                 class="w-full mt-5 py-3 px-4 inline-flex justify-center items-center gap-x-2 text-sm font-semibold rounded-lg border border-transparent bg-blue-600 text-white hover:bg-blue-700">

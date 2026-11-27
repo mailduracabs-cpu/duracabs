@@ -541,6 +541,23 @@ class Vehicle extends Model
         );
     }
 
+    public function selfDriveOrders(): HasMany
+    {
+        return $this->hasMany(Order::class, 'vehicle_id');
+    }
+
+    public function scopeAvailableForRentalPeriod(
+        Builder $query,
+        \Carbon\Carbon $start,
+        \Carbon\Carbon $end,
+        ?int $excludeBookingId = null,
+    ): Builder {
+        return $query
+            ->whereDoesntHave('selfDriveBookings', fn (Builder $query) => $query->blockingRentalPeriod($start, $end)
+                ->when($excludeBookingId, fn (Builder $query, int $id) => $query->whereKeyNot($id)))
+            ->whereDoesntHave('selfDriveOrders', fn (Builder $query) => $query->blockingRentalPeriod($start, $end));
+    }
+
     /*
     |--------------------------------------------------------------------------
     | Vehicle Image URL Accessors

@@ -46,6 +46,9 @@ final class ReplaceMedia
         ?string $fieldName = null,
         string $preferredVariant = 'original',
     ): AppMedia {
+        if (($oldMedia->metadata['encrypted'] ?? false) === true) {
+            throw \Illuminate\Validation\ValidationException::withMessages(['file' => 'Replace this document from Customer KYC Details.']);
+        }
         $newMedia = null;
 
         try {

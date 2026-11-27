@@ -157,6 +157,11 @@ final class OptimizeMediaJob implements ShouldQueue
                 )
             );
 
+            if (($media->metadata['encrypted'] ?? false) === true) {
+                // The dashboard reports compressed image size, not encryption overhead.
+                $storedSize = strlen(\Illuminate\Support\Facades\Crypt::decryptString($disk->get($storedPath)));
+            }
+
             if ($storedSize <= 0) {
                 throw new RuntimeException(
                     'The stored media file is empty.'

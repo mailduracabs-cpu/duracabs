@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\Order;
 use App\Services\RazorpayService;
+use App\Services\StaffBookingPayments;
 use App\Services\WhatsAppService;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\RedirectResponse;
@@ -40,6 +41,10 @@ class RazorpayPaymentController extends Controller
                 ->route('checkout')
                 ->with('error', 'Booking not found.');
         }
+        if (StaffBookingPayments::manages($order->id)) {
+            return redirect()->route('checkout')->with('error', 'Use the Razorpay payment link from Dura Cabs to pay this booking.');
+        }
+
 
         if ((float) $order->grand_total <= 0) {
             return redirect()
@@ -107,6 +112,10 @@ class RazorpayPaymentController extends Controller
                 ->route('checkout')
                 ->with('error', 'Booking not found.');
         }
+        if (StaffBookingPayments::manages($order->id)) {
+            return redirect()->route('checkout')->with('error', 'Use the Razorpay payment link from Dura Cabs to pay this booking.');
+        }
+
 
         try {
             $paymentWasProcessed = false;

@@ -83,7 +83,7 @@ namespace App\Services {
         public static function verifyPayment(...$args) { return ['status' => self::$validSignature]; }
         public static function fetchPayment($id) { return ['status' => true, 'data' => self::$payments[$id] ?? []]; }
     }
-    class SelfDriveAvailabilityService { public bool $available = true; public function check($data) { return ['status' => $this->available]; } }
+    class SelfDriveAvailabilityService { public bool $available = true; public function check($data, bool $allowPast = false, bool $lockConflicts = false) { return ['status' => $this->available]; } }
     class SelfDriveBookingService { public int $notifications = 0; public function notifyVerifiedCreation($booking) { $this->notifications++; } }
     class WhatsAppService { public static int $notifications = 0; public static function dispatchEvent(...$args) { self::$notifications++; } }
 }
@@ -194,6 +194,11 @@ namespace {
     $result = $service->completeCaptured($web, 'pay_web');
     check(count(DB::$rows['orders']) === 1 && count(DB::$rows['addresses']) === 1 && count(DB::$rows['items']) === 1, 'website creates order relations after capture');
     check($result['paid_amount'] === 500.0 && $result['remaining_amount'] === 10480.0, 'website token exact');
+    $unavailable = draft($service);
+    app(\App\Services\SelfDriveAvailabilityService::class)->available = false;
+    rejects(fn () => $service->gatewayOrder($unavailable), 'unavailable rental before opening payment');
+    check($service->owned(-$unavailable->id, 7)->gateway_order_id === null, 'no gateway order for unavailable rental');
+    app(\App\Services\SelfDriveAvailabilityService::class)->available = true;
     $review = draft($service); $g = $service->gatewayOrder($review); $review = $service->owned(-$review->id, 7);
     RazorpayService::$payments['pay_review'] = payment('pay_review', $g['id']);
     app(\App\Services\SelfDriveAvailabilityService::class)->available = false;

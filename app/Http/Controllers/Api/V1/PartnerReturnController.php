@@ -37,6 +37,7 @@ class PartnerReturnController extends PartnerController
         }
         return response()->json(['data' => [
             'booking_no' => $row->booking_no, 'status' => $row->status,
+            'customer_pickup_required' => (bool) $row->customer_pickup_required,
             'start_km' => $row->start_km, 'started_at' => $row->trip_start_datetime?->toIso8601String(),
             'details' => $draft['details'] ?? [
                 'returned_at' => $row->trip_end_datetime?->toIso8601String(),
@@ -50,6 +51,19 @@ class PartnerReturnController extends PartnerController
             'admin_confirmed' => (bool) $row->return_admin_confirmed_at,
             'bill' => $this->service()->bill($row),
         ]]);
+    }
+
+    public function pickupOdometer(Request $request, int $booking)
+    {
+        $row = $this->booking($request, $booking);
+        $slot = array_search('odometer', \App\Services\CustomerSelfDriveHandover::PHOTOS, true);
+        $path = $row->pickup_images[$slot] ?? null;
+        abort_unless($row->customer_pickup_required && is_string($path)
+            && str_starts_with($path, 'self-drive/customer-pickups/' . $row->id . '/')
+            && Storage::disk('local')->exists($path), 404);
+        return Storage::disk('local')->response($path, null, [
+            'Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff',
+        ]);
     }
 
     public function draft(Request $request, int $booking)

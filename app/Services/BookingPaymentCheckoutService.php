@@ -71,6 +71,8 @@ class BookingPaymentCheckoutService
             if (! $row || $row->booking_id || $row->state === 'paid_review_required') {
                 throw new RuntimeException('Checkout already paid. Please check your bookings.');
             }
+            $payload = json_decode($row->payload, true, 512, JSON_THROW_ON_ERROR);
+            $this->checkAvailability($row->source, $payload['attributes'], $payload);
             if (! $row->gateway_order_id) {
                 if (Carbon::parse($row->created_at)->lt(now()->subMinutes(30))) {
                     throw new RuntimeException('Checkout expired. Please select your vehicle again.');
@@ -326,7 +328,7 @@ class BookingPaymentCheckoutService
         }
         $availability = app(SelfDriveAvailabilityService::class)->check([
             'vehicle_id' => $vehicleId, 'start_datetime' => $start->toDateTimeString(), 'end_datetime' => $end->toDateTimeString(),
-        ]);
+        ], lockConflicts: true);
         if (! ($availability['status'] ?? false)) {
             throw new RuntimeException('Vehicle is no longer available for these dates.');
         }

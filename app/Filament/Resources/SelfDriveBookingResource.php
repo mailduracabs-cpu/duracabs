@@ -46,7 +46,8 @@ class SelfDriveBookingResource extends Resource
     public static function getEloquentQuery(): Builder
     {
         $query = parent::getEloquentQuery()->with([
-            'customer', 'vehicle', 'transporter',
+            'customer', 'vehicle', 'transporter', 'staffCreation.staff',
+            'transporter.user', 'vehicle.transporter.user', 'vehicle.user',
         ]);
 
         if (! static::isTransporterPanel()) {
@@ -84,12 +85,12 @@ class SelfDriveBookingResource extends Resource
 
     public static function canDelete(Model $record): bool
     {
-        return ! static::isTransporterPanel();
+        return ! static::isTransporterPanel() && auth()->user()?->isAdmin() === true;
     }
 
     public static function canDeleteAny(): bool
     {
-        return ! static::isTransporterPanel();
+        return ! static::isTransporterPanel() && auth()->user()?->isAdmin() === true;
     }
 
     public static function form(Form $form): Form
@@ -248,20 +249,10 @@ class SelfDriveBookingResource extends Resource
                                 return [];
                             }
 
-                            $busyVehicleIds = SelfDriveBooking::query()
-                                ->activeBooking()
-                                ->overlapping($start, $end)
-                                ->when(
-                                    $record?->exists,
-                                    fn (Builder $query) =>
-                                        $query->whereKeyNot($record->getKey())
-                                )
-                                ->pluck('vehicle_id');
-
                             return Vehicle::query()
                                 ->with('transporter')
                                 ->where('is_active', true)
-                                ->whereNotIn('id', $busyVehicleIds)
+                                ->availableForRentalPeriod($start, $end, $record?->getKey())
                                 ->orderBy('car_company_name')
                                 ->orderBy('model_name')
                                 ->get()
@@ -666,34 +657,52 @@ class SelfDriveBookingResource extends Resource
             Forms\Components\Section::make('Customer KYC Documents')
                 ->relationship('customer')
                 ->schema([
-                    Forms\Components\TextInput::make('aadhar_number')
-                        ->label('Aadhaar Number')
-                        ->disabled(),
-                    Forms\Components\FileUpload::make('aadhar_front')
-                        ->label('Aadhaar Front')
-                        ->disk('public')
-                        ->image()
-                        ->disabled(),
-                    Forms\Components\FileUpload::make('aadhar_back')
-                        ->label('Aadhaar Back')
-                        ->disk('public')
-                        ->image()
-                        ->disabled(),
-                    Forms\Components\TextInput::make('driving_licence_number')
-                        ->label('Driving Licence Number')
-                        ->disabled(),
-                    Forms\Components\FileUpload::make('driving_licence_front')
-                        ->label('Driving Licence Front')
-                        ->disk('public')
-                        ->image()
-                        ->disabled(),
-                    Forms\Components\FileUpload::make('driving_licence_back')
-                        ->label('Driving Licence Back')
-                        ->disk('public')
-                        ->image()
-                        ->disabled(),
+                    Forms\Components\Placeholder::make('kyc_documents_card')
+                        ->hiddenLabel()
+                        ->content(function ($record) {
+                            if (! $record) {
+                                return 'Customer not found';
+                            }
+                            $last4 = function ($value) {
+                                $digits = preg_replace('/\s+/', '', (string) $value);
+                                return $digits === '' ? null : substr($digits, -4);
+                            };
+                            $aadhaar = $last4($record->aadhar_number);
+                            $dl = $last4($record->driving_licence_number);
+                            $docs = [
+                                'trip_aadhaar_front' => ['aadhar_front', 'Aadhaar Front'],
+                                'trip_aadhaar_back' => ['aadhar_back', 'Aadhaar Back'],
+                                'trip_licence_front' => ['driving_licence_front', 'DL Front'],
+                                'trip_licence_back' => ['driving_licence_back', 'DL Back'],
+                            ];
+                            $tiles = '';
+                            foreach ($docs as $slot => [$column, $label]) {
+                                $path = $record->{$column};
+                                if (is_string($path) && str_starts_with($path, 'self-drive/')) {
+                                    $url = e(route('admin.customer-kyc.file', ['user' => $record->id, 'slot' => $slot], false));
+                                    $image = '<a href="'.$url.'" target="_blank" rel="noopener" title="Open full size">'
+                                        .'<img src="'.$url.'" alt="'.e($label).'" loading="lazy" style="width:100%;height:96px;object-fit:cover;border-radius:6px;display:block;"></a>';
+                                } else {
+                                    $image = '<div style="height:96px;border-radius:6px;background:rgba(127,127,127,.12);display:flex;align-items:center;justify-content:center;font-size:12px;opacity:.7;">Not uploaded</div>';
+                                }
+                                $tiles .= '<div style="border:1px solid rgba(127,127,127,.25);border-radius:8px;padding:6px;">'.$image
+                                    .'<div style="font-size:12px;margin-top:4px;text-align:center;">'.e($label).'</div></div>';
+                            }
+                            $status = $record->isKycApproved()
+                                ? '<span style="color:#15803d;font-weight:600;">&#10004; KYC Verified</span>'
+                                : '<span style="color:#b45309;font-weight:600;">KYC Pending</span>';
+                            $info = '<div style="display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;margin-bottom:10px;font-size:14px;">'
+                                .$status
+                                .'<span>Aadhaar: <b>'.($aadhaar ? 'XXXX XXXX '.e($aadhaar) : '&mdash;').'</b></span>'
+                                .'<span>DL: <b>'.($dl ? '&bull;&bull;&bull;&bull; '.e($dl) : '&mdash;').'</b></span></div>';
+                            return new \Illuminate\Support\HtmlString(
+                                $info
+                                .'<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:10px;max-width:620px;">'.$tiles.'</div>'
+                                .'<div style="font-size:12px;opacity:.6;margin-top:6px;">Photo par click karke full size dekhein</div>'
+                            );
+                        }),
                 ])
-                ->columns(2)
+
                 ->collapsible()
                 ->collapsed()
                 ->visible(fn (?SelfDriveBooking $record): bool =>
@@ -869,36 +878,71 @@ class SelfDriveBookingResource extends Resource
                     'trip_complaint_count' => (clone $reviews)->where('rating', 1)->selectRaw('COUNT(*)'),
                 ]);
             })
+            ->heading(fn ($livewire): string => 'Bookings · '.$livewire->getFilteredTableQuery()->count())
             ->defaultSort('id', 'desc')
+            // Compact booking list v1
+            ->poll('30s')
+            ->recordClasses(function (SelfDriveBooking $record): string {
+                $status = strtolower(trim((string) $record->status));
+                if (in_array($status, ['cancelled', 'canceled', 'cancel'], true)) {
+                    return 'dc-booking-cancelled';
+                }
+                $closed = in_array($status, ['completed', 'returned', 'rejected', 'refunded', 'failed'], true);
+                $at = now();
+                if (! $closed && $record->start_datetime && $record->end_datetime
+                    && $record->start_datetime->lte($at) && $record->end_datetime->gt($at)) {
+                    return 'dc-booking-running';
+                }
+                return $status === 'pending' ? 'dc-booking-pending' : '';
+            })
             ->columns([
+                Tables\Columns\TextColumn::make('staffCreation.staff_name')
+                    ->toggleable(isToggledHiddenByDefault: true)
+                    ->getStateUsing(fn (SelfDriveBooking $record): ?string => $record->staffCreation
+                        ? \App\Services\SelfDriveBookingListDetails::staffName($record->staffCreation->staff, $record->staffCreation->staff_name, (int) $record->staffCreation->staff_id) : null)
+                    ->label('Created by staff')
+                    ->description(fn ($record) => $record->staffCreation ? 'Staff #'.$record->staffCreation->staff_id : null)
+                    ->searchable()
+                    ->visible(fn () => auth()->user()?->isAdmin() === true),
+
                 Tables\Columns\TextColumn::make('booking_no')
-                    ->searchable()->sortable()->copyable()->weight('bold'),
+                    ->label('Booking')->searchable()->sortable()->copyable()->weight('bold')->wrap()
+                    ->description(fn (SelfDriveBooking $record) => auth()->user()?->isAdmin() === true
+                        ? \App\Services\SelfDriveBookingListDetails::staff($record) : null),
                 Tables\Columns\TextColumn::make('customer.name')
-                    ->label('Customer')->searchable()
+                    ->label('Customer')->searchable()->wrap()
                     ->description(fn (SelfDriveBooking $record) =>
                         $record->customer?->mobile ?: 'No mobile'),
                 Tables\Columns\TextColumn::make('vehicle.vehicle_number')
-                    ->label('Vehicle')->searchable()
-                    ->description(fn (SelfDriveBooking $record) =>
-                        trim(
-                            ($record->vehicle?->car_company_name ?? '') . ' ' .
-                            ($record->vehicle?->model_name ?? '')
-                        )),
+                    ->label('Vehicle')->searchable()->wrap()
+                    ->description(fn (SelfDriveBooking $record) => \App\Services\SelfDriveBookingListDetails::vehicle($record)),
                 Tables\Columns\TextColumn::make('start_datetime')
-                    ->label('Pickup')->dateTime('d M Y, h:i A')->sortable(),
+                    ->label('Start Date')->dateTime('d M y')
+                    ->description(fn (SelfDriveBooking $record): ?string => $record->start_datetime?->format('h:i A'))
+                    ->sortable(),
+                Tables\Columns\TextColumn::make('end_datetime')
+                    ->label('End Date')->dateTime('d M y')
+                    ->description(fn (SelfDriveBooking $record): ?string => $record->end_datetime?->format('h:i A'))
+                    ->sortable(),
                 Tables\Columns\TextColumn::make('final_amount')
+                    ->toggleable(isToggledHiddenByDefault: true)
                     ->label('Rental Total')->money('INR')->sortable(),
                 Tables\Columns\TextColumn::make('security_deposit')
+                    ->toggleable(isToggledHiddenByDefault: true)
                     ->label('Security')->money('INR')->sortable(),
                 Tables\Columns\TextColumn::make('paid_amount')
+                    ->toggleable(isToggledHiddenByDefault: true)
                     ->label('Paid')->money('INR')->sortable(),
                 Tables\Columns\TextColumn::make('remaining_amount')
+                    ->toggleable(isToggledHiddenByDefault: true)
                     ->label('Balance')->money('INR')->sortable(),
                 Tables\Columns\TextColumn::make('payment_type')
+                    ->toggleable(isToggledHiddenByDefault: true)
                     ->badge()->formatStateUsing(
                         fn ($state) => $state === 'advance' ? '₹500 Advance' : 'Full'
                     ),
                 Tables\Columns\TextColumn::make('payment_status')
+                    ->toggleable(isToggledHiddenByDefault: true)
                     ->badge()->color(fn ($state) => match ($state) {
                         'paid' => 'success',
                         'partial' => 'warning',
@@ -906,37 +950,34 @@ class SelfDriveBookingResource extends Resource
                         default => 'gray',
                     }),
                 Tables\Columns\TextColumn::make('return_draft.admin_request.reason')
+                    ->toggleable(isToggledHiddenByDefault: true)
                     ->label('Return approval request')->limit(45)->wrap()
                     ->tooltip(fn (SelfDriveBooking $record) => $record->return_draft['admin_request']['reason'] ?? null),
                 Tables\Columns\TextColumn::make('return_admin_confirmed_at')
+                    ->toggleable(isToggledHiddenByDefault: true)
                     ->label('Admin return approval')->dateTime(),
+                Tables\Columns\ViewColumn::make('compact_payment')
+                    ->label('Payment')
+                    ->view('filament.self-drive-bookings.compact-payment'),
                 Tables\Columns\SelectColumn::make('status')
-                    ->label('Status')
-                    ->options(static::statusOptions())
-                    ->selectablePlaceholder(false)
-                    ->beforeStateUpdated(function (SelfDriveBooking $record, $state): void {
-                        if (
-                            $state === SelfDriveBooking::STATUS_COMPLETED
-                            && (
-                                $record->payment_status !== 'paid'
-                                || (float) $record->remaining_amount > 0.009
-                            )
-                        ) {
-                            throw ValidationException::withMessages([
-                                'status' => 'Full payment receive hone ke baad hi booking Completed ho sakti hai.',
-                            ]);
+                    ->label('Status')->options(static::statusOptions())->selectablePlaceholder(false)
+                    ->disabled(fn (): bool => static::isTransporterPanel() || auth()->user()?->canUseAdminLogin() !== true)
+                    ->updateStateUsing(function (SelfDriveBooking $record, $state, $livewire): string {
+                        abort_unless(! static::isTransporterPanel() && auth()->user()?->canUseAdminLogin(), 403);
+                        if ($state === SelfDriveBooking::STATUS_COMPLETED) {
+                            $livewire->mountTableAction('complete_booking', $record->getKey());
+                            return (string) $record->status;
                         }
-                    })
-                    ->afterStateUpdated(function (SelfDriveBooking $record, $state): void {
-                        $record->refresh();
-
-                        Notification::make()
-                            ->title('Booking status updated')
-                            ->body('Status changed to ' . Str::headline((string) $state) . '.')
-                            ->success()
-                            ->send();
+                        if (! array_key_exists((string) $state, static::statusOptions())) {
+                            throw ValidationException::withMessages(['status' => 'Invalid booking status.']);
+                        }
+                        $record->status = $state;
+                        $record->save();
+                        Notification::make()->title('Booking status updated')->success()->send();
+                        return (string) $record->status;
                     }),
                 Tables\Columns\TextColumn::make('trip_feedback')
+                    ->toggleable(isToggledHiddenByDefault: true)
                     ->label('Complaint / Rating')
                     ->visible(fn (): bool => static::canViewTripFeedback())
                     ->getStateUsing(function (SelfDriveBooking $record): string {
@@ -969,16 +1010,74 @@ class SelfDriveBookingResource extends Resource
                         })),
             ])
             ->filters([
+                Tables\Filters\Filter::make('created_month')
+                    ->label('Booking created month')
+                    ->form([
+                        Forms\Components\Select::make('month')->label('Month')
+                            ->options(collect(range(1, 12))->mapWithKeys(fn (int $month): array => [
+                                $month => Carbon::create(2000, $month, 1)->format('F'),
+                            ])->all()),
+                        Forms\Components\TextInput::make('year')->label('Year')
+                            ->numeric()->minValue(1900)->maxValue(2100)->default(now()->year),
+                    ])
+                    ->query(function (Builder $query, array $data): Builder {
+                        if (blank($data['month'] ?? null)) {
+                            return $query;
+                        }
+                        $year = filter_var($data['year'] ?? now()->year, FILTER_VALIDATE_INT);
+                        $month = filter_var($data['month'], FILTER_VALIDATE_INT);
+                        if (!$year || $year < 1900 || $year > 2100 || !$month || $month < 1 || $month > 12) {
+                            return $query->whereRaw('1 = 0');
+                        }
+                        $from = Carbon::create($year, $month, 1)->startOfDay();
+
+                        return $query->where('self_drive_bookings.created_at', '>=', $from)
+                            ->where('self_drive_bookings.created_at', '<', $from->copy()->addMonth());
+                    })
+                    ->indicateUsing(fn (array $data): ?string => filled($data['month'] ?? null)
+                        ? 'Created month '.($data['month'] ?? '').'/'.($data['year'] ?? now()->year) : null),
+                Tables\Filters\SelectFilter::make('created_by_staff')
+                    ->label('Created by staff')
+                    ->options(fn (): array => \App\Services\SelfDriveBookingListDetails::staffOptions())
+                    ->searchable()
+                    ->query(function (Builder $query, array $data): Builder {
+                        $staffId = $data['value'] ?? null;
+
+                        return $query->when(filled($staffId), fn (Builder $query): Builder =>
+                            $query->whereHas('staffCreation', fn (Builder $creation): Builder =>
+                                $creation->where('staff_id', $staffId)));
+                    })
+                    ->visible(fn (): bool => ! static::isTransporterPanel() && auth()->user()?->isAdmin() === true),
                 Tables\Filters\SelectFilter::make('payment_status')
                     ->options(static::paymentStatuses()),
                 Tables\Filters\SelectFilter::make('status')
                     ->options(static::statusOptions()),
                 Tables\Filters\SelectFilter::make('vehicle_id')
+                    ->label('Select Vehicle')
                     ->relationship('vehicle', 'vehicle_number')
-                    ->searchable()->preload(),
+                    ->getOptionLabelFromRecordUsing(fn ($record): string => trim($record->vehicle_number . ' - ' . $record->model_name))
+                    ->searchable(['vehicle_number', 'model_name', 'car_company_name'])
+                    ->preload(),
             ])
             ->actions([
+                Tables\Actions\ActionGroup::make([
+                static::completeBookingAction(),
+                Tables\Actions\Action::make('retry_completion_whatsapp')
+                    ->label('Resend bill / refund / review')->icon('heroicon-o-chat-bubble-left-right')->color('success')
+                    ->visible(fn (SelfDriveBooking $record): bool => ! static::isTransporterPanel()
+                        && auth()->user()?->canUseAdminLogin() === true && $record->status === 'completed')
+                    ->requiresConfirmation()
+                    ->modalDescription('Retry failed invoice, security-refund and review messages. Already accepted/delivered messages are not duplicated.')
+                    ->action(function (SelfDriveBooking $record): void {
+                        abort_unless(! static::isTransporterPanel() && auth()->user()?->canUseAdminLogin(), 403);
+                        $statuses = app(\App\Services\StaffBookingWhatsApp::class)->sendCompletionNotices($record->fresh(), true);
+                        Notification::make()->title('Completion WhatsApp status')
+                            ->body(collect($statuses)->map(fn ($status, $event): string => $event.': '.$status)->implode('; '))
+                            ->info()->persistent()->send();
+                    }),
+
                 static::securityRefundAction(),
+                \App\Filament\StaffActivityActions::booking()->visible(fn () => ! static::isTransporterPanel() && auth()->user()?->isAdmin() === true),
                 Tables\Actions\EditAction::make()
                     ->visible(fn () => ! static::isTransporterPanel()),
 
@@ -988,6 +1087,7 @@ class SelfDriveBookingResource extends Resource
                     ->color('success')
                     ->visible(fn (SelfDriveBooking $record) =>
                         ! static::isTransporterPanel()
+                        && ! \App\Services\StaffBookingPayments::manages($record->id, 'self_drive')
                         && (float) $record->remaining_amount > 0
                         && ! in_array($record->status, ['cancelled', 'rejected'], true))
                     ->form([
@@ -1027,6 +1127,8 @@ class SelfDriveBookingResource extends Resource
                                 $get('method') !== 'razorpay_link'),
                     ])
                     ->action(function (SelfDriveBooking $record, array $data): void {
+                        abort_if(\App\Services\StaffBookingPayments::manages($record->id, 'self_drive'),
+                            409, 'Use the Staff App to collect payment for this booking.');
                         $record->loadMissing(['customer', 'vehicle']);
 
                         $amount = round((float) $data['amount'], 2);
@@ -1204,6 +1306,7 @@ class SelfDriveBookingResource extends Resource
                     ->color('success')
                     ->visible(fn (SelfDriveBooking $record) =>
                         $record->vendor_confirmation_status === 'pending'
+                        && $record->booking_status !== 'pending_payment'
                         && ! in_array($record->status, [
                             SelfDriveBooking::STATUS_CANCELLED,
                             'rejected',
@@ -1211,6 +1314,7 @@ class SelfDriveBookingResource extends Resource
                         ], true))
                     ->requiresConfirmation()
                     ->action(function (SelfDriveBooking $record): void {
+                        abort_if($record->booking_status === 'pending_payment', 409, 'Confirm the payment before approving this booking.');
                         $admin = ! static::isTransporterPanel();
                         abort_if($admin && ! auth()->user()?->canUseAdminLogin(), 403);
 
@@ -1542,13 +1646,12 @@ class SelfDriveBookingResource extends Resource
                     )
                     ->openUrlInNewTab(),
 
-                Tables\Actions\DeleteAction::make()
-                    ->visible(fn () => ! static::isTransporterPanel()),
+                \App\Filament\SelfDriveDeleteActions::configure(Tables\Actions\DeleteAction::make()),
+                ])->label('Actions')->icon('heroicon-m-ellipsis-horizontal')->button()->size('xs')->color('gray'),
             ])
             ->bulkActions([
                 Tables\Actions\BulkActionGroup::make([
-                    Tables\Actions\DeleteBulkAction::make()
-                        ->visible(fn () => ! static::isTransporterPanel()),
+                    \App\Filament\SelfDriveDeleteActions::configure(Tables\Actions\DeleteBulkAction::make()),
                 ]),
             ]);
     }
@@ -1705,6 +1808,7 @@ class SelfDriveBookingResource extends Resource
                 ->required(fn (SelfDriveBooking $record) => ! $record->trip_start_datetime)
                 ->maxDate(now())->live(onBlur: true),
             Forms\Components\TextInput::make('start_km')->label('Start KM')->numeric()->minValue(0)
+                ->required(fn (SelfDriveBooking $record): bool => $record->start_km === null)
                 ->default(fn (SelfDriveBooking $record) => $record->start_km ?? $record->return_draft['details']['start_km'] ?? null)
                 ->readOnly(fn (SelfDriveBooking $record) => filled($record->start_km))->live(onBlur: true),
             Forms\Components\DateTimePicker::make('returned_at')->label('Actual return date / time')->required()->maxDate(now())
@@ -1756,6 +1860,122 @@ class SelfDriveBookingResource extends Resource
             Forms\Components\Hidden::make('return_preview')->dehydrated(false),
             Forms\Components\Hidden::make('confirmation')->afterStateHydrated($refreshBill),
         ];
+    }
+
+    public static function completeBookingAction(): Tables\Actions\Action
+    {
+        // minimal-completion-v2
+        // completion-security-refund-v3
+        return Tables\Actions\Action::make('complete_booking')
+            ->label('Complete booking')->icon('heroicon-o-check-circle')->color('success')
+            ->visible(fn (SelfDriveBooking $record): bool => ! static::isTransporterPanel()
+                && auth()->user()?->canUseAdminLogin() === true
+                && !in_array($record->status, ['completed', 'cancelled', 'rejected', 'failed'], true))
+            ->modalHeading(fn (SelfDriveBooking $record): string => 'Complete '.$record->booking_no)
+            ->modalDescription('Saved trip/booking dates use hongi. Vehicle return aur received payment confirm karein.')
+            ->modalWidth('2xl')->modalSubmitActionLabel('Complete & save')
+            ->form(function (SelfDriveBooking $record): array {
+                $completion = app(\App\Services\AdminSelfDriveCompletion::class);
+                $returned = $completion->returned($record);
+                $refresh = function (Get $get, Set $set) use ($completion, $record): void {
+                    $set('confirmation', null);
+                    $set('money_received', false);
+                    $input = [];
+                    foreach (['quick_at', 'start_km', 'end_km', 'fuel'] as $key) $input[$key] = $get($key);
+                    try {
+                        $bill = $completion->quickPreview($record, $input);
+                        $set('quick_balance', $bill['balance_due']);
+                        $set('received_amount', number_format((float) $bill['balance_due'], 2, '.', ''));
+                        $set('confirmation', $bill['confirmation'] ?? null);
+                        $set('quick_bill', 'Rent ₹'.number_format($bill['rental'], 2)
+                            .' · Security ₹'.number_format($bill['security_deposit'], 2)
+                            .' · Paid ₹'.number_format($bill['paid'], 2)
+                            .' · Balance ₹'.number_format($bill['balance_due'], 2));
+                    } catch (ValidationException $e) {
+                        $set('quick_balance', null);
+                        $set('received_amount', 0);
+                        $set('quick_bill', collect($e->errors())->flatten()->first() ?? 'Fill KM and return fuel.');
+                    }
+                };
+                $tripFields = $returned ? [] : [
+                    Forms\Components\TextInput::make('start_km')->label('Start KM')->numeric()->minValue(0)
+                        ->visible($record->start_km === null)->required($record->start_km === null)
+                        ->default($record->start_km ?? data_get($record->return_draft, 'details.start_km'))
+                        ->live(onBlur: true)->afterStateUpdated($refresh),
+                    Forms\Components\TextInput::make('end_km')->label('End KM')->numeric()->minValue(0)->required()
+                        ->default($record->end_km ?? data_get($record->return_draft, 'details.end_km'))
+                        ->live(onBlur: true)->afterStateUpdated($refresh),
+                    Forms\Components\Select::make('fuel')->label('Return fuel')->required()
+                        ->options(['empty'=>'Empty','quarter'=>'1/4','half'=>'1/2','three_quarters'=>'3/4','full'=>'Full'])
+                        ->default($record->drop_fuel_level ?? data_get($record->return_draft, 'details.fuel'))
+                        ->live()->afterStateUpdated($refresh),
+                ];
+                return [
+                    Forms\Components\Hidden::make('completion_request')->default(fn (): string => (string) Str::uuid()),
+                    Forms\Components\Hidden::make('completion_version')->default(fn (): string => $completion->version($record)),
+                    Forms\Components\Hidden::make('quick_at')->default(now()->format('Y-m-d H:i:s')),
+                    Forms\Components\Grid::make($record->start_km === null ? 3 : 2)->schema($tripFields)->visible(! $returned),
+                    Forms\Components\Placeholder::make('quick_summary')->label('Final bill')
+                        ->content(fn (Get $get): string => $get('quick_bill') ?? 'Fill KM and return fuel.'),
+                    Forms\Components\Hidden::make('quick_bill')->dehydrated(false),
+                    Forms\Components\Hidden::make('quick_balance')->dehydrated(false),
+                    Forms\Components\Hidden::make('confirmation')->afterStateHydrated($refresh),
+                    Forms\Components\Grid::make(2)->schema([
+                        Forms\Components\TextInput::make('received_amount')->label('Payment received')->prefix('₹')
+                            ->numeric()->minValue(0)->required()->default(0),
+                        Forms\Components\Select::make('received_method')->label('Method')->native(false)
+                            ->options(['cash'=>'Cash','upi'=>'UPI','bank'=>'Bank transfer','card'=>'Card'])
+                            ->default('cash')->required()->live(),
+                        Forms\Components\TextInput::make('received_reference')->label('Transaction reference')->maxLength(200)
+                            ->visible(fn (Get $get): bool => filled($get('received_method')) && $get('received_method') !== 'cash')
+                            ->required(fn (Get $get): bool => filled($get('received_method')) && $get('received_method') !== 'cash')
+                            ->columnSpanFull(),
+                        Forms\Components\Checkbox::make('money_received')->label('Payment actually receive ho gaya hai')
+                            ->default(false)->columnSpanFull(),
+                    ])->visible(fn (Get $get): bool => (float) $get('quick_balance') > 0),
+                    Forms\Components\Checkbox::make('refund_security')
+                        ->label('Security refund record karein (available ₹'.number_format((float) (SelfDriveSecurityRefundService::summary($record)['pending'] ?? 0), 2).')')
+                        ->default(false)->live()
+                        ->visible((float) (SelfDriveSecurityRefundService::summary($record)['pending'] ?? 0) > 0),
+                    Forms\Components\Grid::make(2)->schema([
+                        Forms\Components\TextInput::make('security_refund_amount')->label('Security refund')->prefix('₹')
+                            ->numeric()->minValue(0.01)->required()
+                            ->default(SelfDriveSecurityRefundService::summary($record)['pending']),
+                        Forms\Components\Select::make('security_refund_method')->label('Refund method')
+                            ->options(['cash'=>'Cash','online'=>'UPI / Bank / Gateway paid'])->default('cash')->required()->live(),
+                        Forms\Components\TextInput::make('security_refund_reference')->label('Refund transaction reference')
+                            ->maxLength(200)->required(fn (Get $get): bool => $get('security_refund_method') === 'online')
+                            ->visible(fn (Get $get): bool => $get('security_refund_method') === 'online')->columnSpanFull(),
+                        Forms\Components\Checkbox::make('security_refund_confirmed')
+                            ->label('Ye refund customer ko de diya hai')->default(false)->columnSpanFull(),
+                    ])->visible(fn (Get $get): bool => (bool) $get('refund_security')),
+
+                ];
+            })
+            ->action(function (SelfDriveBooking $record, array $data, Tables\Actions\Action $action): void {
+                abort_unless(! static::isTransporterPanel() && auth()->user()?->canUseAdminLogin(), 403);
+                try {
+                    $done = app(\App\Services\AdminSelfDriveCompletion::class)->completeQuick($record->id, $data, auth()->user());
+                } catch (ValidationException $e) {
+                    Notification::make()->title('Details check karein')
+                        ->body(collect($e->errors())->flatten()->implode(' '))->danger()->persistent()->send();
+                    $action->halt();
+                    return;
+                } catch (\Throwable $e) {
+                    report($e);
+                    Notification::make()->title('Booking was not completed')
+                        ->body('Reopen the popup and check the current bill/payment. If the error continues, check the Laravel log.')
+                        ->danger()->persistent()->send();
+                    $action->halt();
+                    return;
+                }
+                $invoice = \App\Services\StaffBookingWhatsApp::forBooking($done, 'invoice_ready')->value('status') ?? 'not queued';
+                $review = \App\Services\StaffBookingWhatsApp::forBooking($done, 'review_request')->value('status') ?? 'not queued';
+                Notification::make()->title('Booking completed')
+                    ->body('Security refunded ₹'.number_format((float) (data_get($done->return_completion_audit, 'completion.security_refund.amount') ?? 0), 2)
+                        .'. WhatsApp bill: '.$invoice.' · Review: '.$review.'. Delivery is confirmed by the provider webhook.')
+                    ->success()->persistent()->send();
+            });
     }
 
     public static function adminReturnAction(): Tables\Actions\Action

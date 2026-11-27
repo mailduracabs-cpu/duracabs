@@ -87,7 +87,39 @@ final class LiveBookingLocationVerifier
                 }
             }
             $placeId = $row['place_id'] ?? null;
-            if ($country !== 'IN' || !is_string($city) || !is_string($state) || !is_string($placeId) || $placeId === '' || strlen($placeId)>255) continue;
+
+            // Delhi can be returned as a state-level result.
+            // Delhi T3 can be returned as a terminal premise.
+            $delhiSource = preg_match(
+                '/^(?:new\\s+)?delhi(?:\\s+(?:airport|t[123]|terminal\\s*[123]))?$/iu',
+                $source
+            );
+
+            $delhiState = $state === 'Delhi' && $shortState === 'DL';
+
+            $delhiCityOnly = $delhiSource
+                && preg_match('/^(?:new\\s+)?delhi$/iu', $source)
+                && in_array('administrative_area_level_1', $types, true);
+
+            $delhiTerminal = $delhiSource
+                && preg_match('/^delhi\\s+(?:t[123]|terminal\\s*[123])$/iu', $source)
+                && in_array('premise', $types, true)
+                && preg_match('/^Terminal\\s*[123]$/iu',
+                    (string)($row['address_components'][0]['long_name'] ?? ''));
+
+            if ($country !== 'IN'
+                || !is_string($state)
+                || !is_string($placeId)
+                || $placeId === ''
+                || strlen($placeId)>255) continue;
+
+            if (!is_string($city)) {
+                if ($delhiState && ($delhiCityOnly || $delhiTerminal)) {
+                    $city = 'Delhi';
+                } else {
+                    continue;
+                }
+            }
             $display = self::sourceCity($source, $city);
             if ($display === null) continue;
             // Any explicitly supplied state must agree with the result.

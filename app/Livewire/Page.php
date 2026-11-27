@@ -235,49 +235,21 @@ public ?string $query2_search = '';
 
 
     }
-    public function sendOtpMessage()
+    private function sendOtpMessage()
     {
-        $moble_no = $this->mobileNumber;
-        $message = "This is your 4-digit OTP '" . $this->otp . "' for Mobile Number Verification on Duracabs.com. Valid for 5 Minutes only.From DURA CABS";
-        $message2 = "Dear Customer, your OTP for mobile verification is'" . $this->otp . "' Please enter this code to verify your mobile number. This OTP is valid for [time] minutes. Do not share it with anyone.";
-        $message = str_replace(' ', '%20', $message);
+        $result = app(\App\Services\OtpService::class)->sendFareOtp(
+            (string) $this->mobileNumber,
+            'website_service_search',
+            request()->ip()
+        );
 
-        $api_url = "http://manage.sambsms.com/app/smsapi/index.php?key=3627633B7AC9C6&entity=1701165124480381903&tempid=1507165596189427962&campaign=0&routeid=7&type=text&contacts=$moble_no&senderid=DURACB&msg=$message";
+        $this->sendOtpVerify = (bool) ($result['status'] ?? false);
 
-        $client = new Client();
-
-        try {
-            // Make a GET request to the OpenWeather API
-            $response = $client->get($api_url);
-
-            // Send OTP via WhatsApp as well
-            if ($this->mobileNumber && $this->otp) {
-                $whatsappMessage = "🔐 *DURA CABS — OTP Verification*\n\n";
-                $whatsappMessage .= "This is your *4-digit OTP:* " . $this->otp . "\n\n";
-                $whatsappMessage .= "for *mobile number verification* on www.duracabs.com.\n\n";
-                $whatsappMessage .= "⏰ Valid for 5 minutes only.\n\n";
-                $whatsappMessage .= "From,\n\n";
-                $whatsappMessage .= "*Dura Cabs Serives* 🚖";
-                
-                try {
-                    WhatsAppService::send($this->mobileNumber, $whatsappMessage);
-                } catch (\Exception $e) {
-                    // Log WhatsApp error but don't fail the OTP process
-                    \Log::error('WhatsApp OTP send failed: ' . $e->getMessage());
-                }
-            }
-
-            // Handle the retrieved weather data as needed (e.g., pass it to a view)
-            return $this->sendOtpVerify = true;
-
-        } catch (\Exception $e) {
-            // Handle any errors that occur during the API request
-            return view('api_error', ['error' => $e->getMessage()]);
+        if (!$this->sendOtpVerify) {
+            $this->addError('mobileNumber', $result['message'] ?? 'Unable to send OTP.');
         }
 
-
-
-
+        return $this->sendOtpVerify;
     }
 
 
@@ -436,9 +408,11 @@ public ?string $query2_search = '';
 
         $this->sendOtp = true;
         $this->sendOtpVerify = false;
-        $this->otp = random_int(1111, 9999);
+        $this->otp = false;
 
-        $this->sendOtpMessage();
+        if (!$this->sendOtpMessage()) {
+            return;
+        }
         $this->sendSMS();
 
         if ($this->selected_tab === 'return') {
@@ -454,8 +428,10 @@ public ?string $query2_search = '';
             'mobileNumber' => ['required', 'digits:10'],
         ]);
 
-        $this->otp = random_int(1111, 9999);
-        $this->sendOtpMessage();
+        $this->otp = false;
+        if (!$this->sendOtpMessage()) {
+            return;
+        }
         $this->sendOtpVerify = true;
     }
 
@@ -596,61 +572,69 @@ public ?string $query2_search = '';
         }
     }
 
+
+    private function authenticateSearchCustomer(): bool
+    {
+        $user = Auth::user();
+
+        if (!$user) {
+            $result = app(\App\Services\OtpService::class)->verifyFareOtp(
+                (string) $this->mobileNumber,
+                (string) $this->verifyOtp,
+                'website_service_search'
+            );
+
+            if (!($result['status'] ?? false)) {
+                $this->addError('verifyOtp', $result['message'] ?? 'Invalid OTP.');
+                return false;
+            }
+
+            $user = Auth::user();
+        }
+
+        if (
+            !$user ||
+            !$user->canUseCustomerLogin() ||
+            blank($user->mobile) ||
+            $user->roles()->where('name', '!=', User::ROLE_CUSTOMER)->exists() ||
+            $user->permissions()->exists() ||
+            $user->staffAccountCreation()->exists() ||
+            \App\Models\FleetManagement\TransporterProfile::where('user_id', $user->id)->exists()
+        ) {
+            $this->addError('verifyOtp', 'This account cannot use customer login.');
+            return false;
+        }
+
+        $this->mobileNumber = (string) $user->mobile;
+        $this->otp = false;
+        $this->verifyOtp = null;
+
+        return true;
+    }
+
     public function verifySubmitOtp()
     {
-        $result = $this->otp == $this->verifyOtp;
+        if (!$this->authenticateSearchCustomer()) {
+            return;
+        }
 
-        if ($result) {
+
+
+
             
             $inquiry = $this->saveCustomerLead();
-           if (Auth::guest()) {
-            $user = User::where('mobile', $this->mobileNumber)->first();
-            if (!$user) {
-                $user = User::create([
-                    'mobile' => $this->resolvedInquiryMobile(),
-                    'name' => $this->mobileNumber,
-                    'email' => $this->mobileNumber . '@gmail.com',
-                    'password' => encrypt($this->mobileNumber),
-                ]);
 
-                  $loginUrl = route('login');
-                $message = "Dear User,\n\n";
-                $message .= "We are happy to inform that your request for registration has been approved.\n\n";
-                $message .= "Kindly find the user id details below :\n\n";
-                $message .= "User ID : " . $user->email . "\n";
-                $message .= "Password: " . $this->mobileNumber . "\n\n";
-                $message .= "Click and login: " . $loginUrl;
-
-                WhatsAppService::send($this->mobileNumber, $message);
-
-                 // Send WhatsApp message to admin
-                $adminMobile = env('ADMIN_MOBILE');
-                if ($adminMobile) {
-                    $adminMessage = "Dear Duracabs,\n\n";
-                    $adminMessage .= "We have received customer account  registration request \n\n";
-                    $adminMessage .= "Kindly find the user id details below :\n\n";
-                    $adminMessage .= "Name: " . $user->name . "\n";
-                    $adminMessage .= "Mobile Number :" . $user->mobile . "\n";
-                    $adminMessage .= "User ID : " . $user->email . "\n";
-                    $adminMessage .= "Password: " . $this->mobileNumber . "\n";
-                    $adminMessage .= "Click   and login: " . $loginUrl;
-
-                    WhatsAppService::send($adminMobile, $adminMessage);
-                }
-            }
-            Auth::login($user);
-        }
             redirect(route('rides') . '?cityFrom=' . $this->query_id . '&cityTo=' . $this->query2_id . '&date=' . $this->date . '&nameTo=' . $this->query . '&nameFrom=' . $this->query2 . '&tab=' . $this->selected_tab . '&time=' . $this->time);
-        }
+
     }
 
     public function verifySubmitOtpSelfDrive()
     {
-        if ((string) $this->otp !== (string) $this->verifyOtp) {
-            $this->addError('verifyOtp', 'Invalid OTP. Please try again.');
-
+        if (!$this->authenticateSearchCustomer()) {
             return;
         }
+
+
 
 
 
@@ -696,43 +680,7 @@ public ?string $query2_search = '';
         ]);
 
 
-        if (Auth::guest()) {
-            $user = User::where('mobile', $this->mobileNumber)->first();
-            if (!$user) {
-                $user = User::create([
-                    'mobile' => $this->resolvedInquiryMobile(),
-                    'name' => $this->mobileNumber,
-                    'email' => $this->mobileNumber . '@gmail.com',
-                    'password' => encrypt($this->mobileNumber),
-                ]);
 
-                  $loginUrl = route('login');
-                $message = "Dear User,\n\n";
-                $message .= "We are happy to inform that your request for registration has been approved.\n\n";
-                $message .= "Kindly find the user id details below :\n\n";
-                $message .= "User ID : " . $user->email . "\n";
-                $message .= "Password: " . $this->mobileNumber . "\n\n";
-                $message .= "Click and login: " . $loginUrl;
-
-                WhatsAppService::send($this->mobileNumber, $message);
-
-                 // Send WhatsApp message to admin
-                $adminMobile = env('ADMIN_MOBILE');
-                if ($adminMobile) {
-                    $adminMessage = "Dear Duracabs,\n\n";
-                    $adminMessage .= "We have received customer account  registration request \n\n";
-                    $adminMessage .= "Kindly find the user id details below :\n\n";
-                    $adminMessage .= "Name: " . $user->name . "\n";
-                    $adminMessage .= "Mobile Number :" . $user->mobile . "\n";
-                    $adminMessage .= "User ID : " . $user->email . "\n";
-                    $adminMessage .= "Password: " . $this->mobileNumber . "\n";
-                    $adminMessage .= "Click   and login: " . $loginUrl;
-
-                    WhatsAppService::send($adminMobile, $adminMessage);
-                }
-            }
-            Auth::login($user);
-        }
 
         if ($inquiry) {
             return redirect(route('rides') . '?cityFrom=' . $this->query_id . '&date=' . $this->date . '&dateto=' . $this->dateto . '&nameTo=' . $this->query . '&tab=' . $this->selected_tab . '&time=' . $this->time . '&endTime=' . $this->endTime . '&days=' . $hours);
@@ -769,7 +717,11 @@ public ?string $query2_search = '';
 
    public function verifySubmitOtpReturn()
     {
-        $result = $this->otp == $this->verifyOtp;
+        if (!$this->authenticateSearchCustomer()) {
+            return;
+        }
+
+
 
         $km = $this->distanceData['rows'][0]['elements'][0]['distance']['text'];
         $kmValue = $this->distanceData['rows'][0]['elements'][0]['distance']['value'];
@@ -789,43 +741,7 @@ public ?string $query2_search = '';
         // Function call to find date difference
         $dateDiff = $this->dateDiffInDays($date1, $date2);
 
-       if (Auth::guest()) {
-            $user = User::where('mobile', $this->mobileNumber)->first();
-            if (!$user) {
-                $user = User::create([
-                    'mobile' => $this->resolvedInquiryMobile(),
-                    'name' => $this->mobileNumber,
-                    'email' => $this->mobileNumber . '@gmail.com',
-                    'password' => encrypt($this->mobileNumber),
-                ]);
 
-                  $loginUrl = route('login');
-                $message = "Dear User,\n\n";
-                $message .= "We are happy to inform that your request for registration has been approved.\n\n";
-                $message .= "Kindly find the user id details below :\n\n";
-                $message .= "User ID : " . $user->email . "\n";
-                $message .= "Password: " . $this->mobileNumber . "\n\n";
-                $message .= "Click and login: " . $loginUrl;
-
-                WhatsAppService::send($this->mobileNumber, $message);
-
-                 // Send WhatsApp message to admin
-                $adminMobile = env('ADMIN_MOBILE');
-                if ($adminMobile) {
-                    $adminMessage = "Dear Duracabs,\n\n";
-                    $adminMessage .= "We have received customer account  registration request \n\n";
-                    $adminMessage .= "Kindly find the user id details below :\n\n";
-                    $adminMessage .= "Name: " . $user->name . "\n";
-                    $adminMessage .= "Mobile Number :" . $user->mobile . "\n";
-                    $adminMessage .= "User ID : " . $user->email . "\n";
-                    $adminMessage .= "Password: " . $this->mobileNumber . "\n";
-                    $adminMessage .= "Click   and login: " . $loginUrl;
-
-                    WhatsAppService::send($adminMobile, $adminMessage);
-                }
-            }
-            Auth::login($user);
-        }
 
         $inquiry = $this->saveCustomerLead([
             'trip_days' => $dateDiff,
@@ -840,47 +756,15 @@ public ?string $query2_search = '';
 
     public function verifySubmitLocal()
     {
-        $result = $this->otp == $this->verifyOtp;
+        if (!$this->authenticateSearchCustomer()) {
+            return;
+        }
+
+
 
         $inquiry = $this->saveCustomerLead();
 
-        if (Auth::guest()) {
-            $user = User::where('mobile', $this->mobileNumber)->first();
-            if (!$user) {
-                $user = User::create([
-                    'mobile' => $this->resolvedInquiryMobile(),
-                    'name' => $this->mobileNumber,
-                    'email' => $this->mobileNumber . '@gmail.com',
-                    'password' => encrypt($this->mobileNumber),
-                ]);
 
-                  $loginUrl = route('login');
-                $message = "Dear User,\n\n";
-                $message .= "We are happy to inform that your request for registration has been approved.\n\n";
-                $message .= "Kindly find the user id details below :\n\n";
-                $message .= "User ID : " . $user->email . "\n";
-                $message .= "Password: " . $this->mobileNumber . "\n\n";
-                $message .= "Click and login: " . $loginUrl;
-
-                WhatsAppService::send($this->mobileNumber, $message);
-
-                 // Send WhatsApp message to admin
-                $adminMobile = env('ADMIN_MOBILE');
-                if ($adminMobile) {
-                    $adminMessage = "Dear Duracabs,\n\n";
-                    $adminMessage .= "We have received customer account  registration request \n\n";
-                    $adminMessage .= "Kindly find the user id details below :\n\n";
-                    $adminMessage .= "Name: " . $user->name . "\n";
-                    $adminMessage .= "Mobile Number :" . $user->mobile . "\n";
-                    $adminMessage .= "User ID : " . $user->email . "\n";
-                    $adminMessage .= "Password: " . $this->mobileNumber . "\n";
-                    $adminMessage .= "Click   and login: " . $loginUrl;
-
-                    WhatsAppService::send($adminMobile, $adminMessage);
-                }
-            }
-            Auth::login($user);
-        }
 
       
       

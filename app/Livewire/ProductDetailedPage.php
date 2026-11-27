@@ -9,7 +9,6 @@ use App\Services\SeoAutoLinkService;
 use App\Models\Brand;
 use App\Models\Product;
 use App\Models\Vehicle;
-use App\Models\SelfDriveBooking;
 use App\Models\RideInquiry;
 use App\Models\WebsiteSetting;
 use App\SEO\Services\SeoSchemaService;
@@ -665,12 +664,7 @@ private function selfDriveBookingOverlapExists(int $vehicleId): bool
 {
     [$pickupAt, $dropAt] = $this->selfDriveDateTimes();
 
-    return SelfDriveBooking::query()
-        ->where('vehicle_id', $vehicleId)
-        ->whereIn('status', ['pending', 'confirmed', 'running'])
-        ->where('start_datetime', '<', $dropAt->toDateTimeString())
-        ->where('end_datetime', '>', $pickupAt->toDateTimeString())
-        ->exists();
+    return !app(\App\Services\SelfDriveAvailabilityService::class)->isAvailable($vehicleId, $pickupAt, $dropAt);
 }
 
 /**

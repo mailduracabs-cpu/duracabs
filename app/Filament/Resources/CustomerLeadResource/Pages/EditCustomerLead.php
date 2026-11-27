@@ -4,6 +4,7 @@ namespace App\Filament\Resources\CustomerLeadResource\Pages;
 
 use App\Filament\Resources\CustomerLeadResource;
 use App\Models\CustomerSearchActivity;
+use App\Services\StaffInquiryFollowUps;
 use Filament\Actions;
 use Filament\Actions\Action;
 use Filament\Forms\Components\DateTimePicker;
@@ -63,7 +64,7 @@ class EditCustomerLead extends EditRecord
                         && ! $this->record->is_converted
                 )
                 ->action(function (): void {
-                    $this->record->update([
+                    $this->record = StaffInquiryFollowUps::update($this->record, auth()->user(), [
                         'lead_status' =>
                             CustomerSearchActivity::LEAD_CONTACTED,
                         'last_activity_at' => now(),
@@ -102,7 +103,7 @@ class EditCustomerLead extends EditRecord
                     'lead_notes' => $this->record->lead_notes,
                 ])
                 ->action(function (array $data): void {
-                    $this->record->update([
+                    $this->record = StaffInquiryFollowUps::update($this->record, auth()->user(), [
                         'lead_status' =>
                             CustomerSearchActivity::LEAD_FOLLOW_UP,
                         'follow_up_at' => $data['follow_up_at'],
@@ -154,7 +155,7 @@ class EditCustomerLead extends EditRecord
                     fn (): bool => ! $this->record->is_converted
                 )
                 ->action(function (array $data): void {
-                    $this->record->update([
+                    $this->record = StaffInquiryFollowUps::update($this->record, auth()->user(), [
                         'lead_status' => $data['lead_status'],
                         'lead_notes' => $data['lead_notes'],
                         'follow_up_at' => null,
@@ -215,9 +216,7 @@ class EditCustomerLead extends EditRecord
         Model $record,
         array $data
     ): Model {
-        $record->update($data);
-
-        return $record;
+        return StaffInquiryFollowUps::update($record, auth()->user(), $data);
     }
 
     protected function getSavedNotificationTitle(): ?string

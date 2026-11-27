@@ -878,7 +878,8 @@ class VehicleResource extends Resource
                         ->required(),
 
                     TextInput::make('minimum_booking_hours')
-                        ->label('Minimum Hours')
+                        ->label('Minimum Billable Hours')
+                        ->helperText('Shorter bookings are allowed. Rental charges use at least these hours.')
                         ->numeric()
                         ->minValue(1)
                         ->default(24)

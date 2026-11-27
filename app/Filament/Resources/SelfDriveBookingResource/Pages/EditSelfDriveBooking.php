@@ -12,6 +12,14 @@ class EditSelfDriveBooking extends EditRecord
 {
     protected static string $resource = SelfDriveBookingResource::class;
 
+    protected function mutateFormDataBeforeFill(array $data): array
+    {
+        $data['final_amount'] = $this->record->effectiveRentalAmount();
+        $data['gst_amount'] = $this->record->includedGstAmount();
+
+        return $data;
+    }
+
     protected function mutateFormDataBeforeSave(array $data): array
     {
         $total = max(0, (float) ($data['total_amount'] ?? 0));
@@ -107,12 +115,7 @@ class EditSelfDriveBooking extends EditRecord
                     }
                     $this->redirect(SelfDriveBookingResource::getUrl('edit', ['record' => $this->record]));
                 }),
-            Actions\DeleteAction::make()
-                ->requiresConfirmation()
-                ->modalHeading('Delete Self Drive Booking')
-                ->modalDescription(
-                    'Ye booking permanently delete ho jayegi. Is action ko undo nahi kiya ja sakta.'
-                ),
+            \App\Filament\SelfDriveDeleteActions::configure(Actions\DeleteAction::make()),
         ];
     }
 

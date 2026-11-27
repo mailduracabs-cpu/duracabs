@@ -434,6 +434,10 @@ class InvoiceService
                     'taxable_amount' => $booking->taxableRentalAmount(),
                     'gst_amount' => $booking->includedGstAmount(),
                     'rental_total' => $booking->effectiveRentalAmount(),
+                    'security_refunded' => (float) SelfDriveSecurityRefundService::summary($booking)['refunded'],
+                    'security_refund_pending' => SelfDriveSecurityRefundService::summary($booking)['pending'],
+                    'net_amount_retained' => max(0, (float) $booking->paid_amount - (float) SelfDriveSecurityRefundService::summary($booking)['refunded']),
+
                     'security_deposit' => (float) ($booking->security_deposit ?? 0),
                     'grand_total' => $booking->payableAmount(),
                     'paid_amount' => (float) ($booking->paid_amount ?? 0),

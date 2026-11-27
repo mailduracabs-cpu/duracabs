@@ -13,3 +13,8 @@
 /local-master.sql
 /selected_data.sql
 /location_token.txt
+
+# server backups
+*.bak*
+*.backup*
+*.before*

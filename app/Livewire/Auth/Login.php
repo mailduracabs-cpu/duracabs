@@ -132,6 +132,19 @@ class Login extends Component
 
         // A resend cooldown protects both paid messaging channels.
         if (now()->timestamp < (int) session('login_otp_resend_after', 0)) {
+            if (session('login_otp_mobile') === $fullNumber
+                && filled(session('login_otp_hash'))
+                && now()->timestamp < (int) session('login_otp_expires_at', 0)
+                && (int) session('login_otp_attempts', 0) < 5) {
+                $this->resetValidation();
+                $this->resetOtpInputs();
+                $this->sendOtp = true;
+                $this->step = 3;
+                $this->otpmessage = 1;
+                $this->dispatch('otp-step-ready');
+
+                return true;
+            }
             $this->addError('mobile', 'Please wait before requesting another OTP.');
             return false;
         }
@@ -348,6 +361,10 @@ class Login extends Component
             || $user->isModerator()
             || $user->isTransporter()
             || $user->isDriver()
+            || $user->permissions()->exists()
+            || $user->staffAccountCreation()->exists()
+            || \App\Models\FleetManagement\TransporterProfile::where("user_id", $user->id)->exists()
+            || $user->roles()->where("name", "!=", User::ROLE_CUSTOMER)->exists()
         ) {
             $this->otpError =
                 'This mobile number cannot be used for customer login.';
@@ -356,15 +373,12 @@ class Login extends Component
         }
 
         if (! $user->is_active) {
-            $user->forceFill([
-                'is_active' => true,
-            ])->save();
+            $this->otpError = "This account is inactive. Please contact support.";
+            return false;
         }
 
         if (! $user->isCustomer()) {
-            $user->syncRoles([
-                User::ROLE_CUSTOMER,
-            ]);
+            $user->assignRole(User::ROLE_CUSTOMER);
         }
 
         return true;
@@ -443,9 +457,11 @@ class Login extends Component
         }
     }
 
-    private function redirectAfterLogin(User $user): \Illuminate\Http\RedirectResponse
+    private function redirectAfterLogin(User $user): bool
     {
-        return redirect()->intended('/');
+        $this->redirectIntended('/');
+
+        return true;
     }
 
     private function generateUniqueEmail(): string

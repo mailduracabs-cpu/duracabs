@@ -661,10 +661,13 @@ class ServiceSearchPanel extends Component
         }
 
         if (
-            $user->isAdmin()
-            || $user->isModerator()
-            || $user->isTransporter()
-            || $user->isDriver()
+            (! $user->isCustomer() || ! $user->isActiveAccount())
+            && (
+                $user->isAdmin()
+                || $user->isModerator()
+                || $user->isTransporter()
+                || $user->isDriver()
+            )
         ) {
             throw new \RuntimeException(
                 'This account cannot be used as a customer.'

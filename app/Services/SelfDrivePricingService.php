@@ -28,12 +28,6 @@ class SelfDrivePricingService
         $minimumHours = max(1, (int) ($vehicle->minimum_booking_hours ?? 1));
         $maximumHours = (int) ($vehicle->maximum_booking_hours ?? 0);
 
-        if ($selectedHours < $minimumHours) {
-            throw new InvalidArgumentException(
-                "Minimum booking duration is {$minimumHours} hour(s)."
-            );
-        }
-
         if ($maximumHours > 0 && $selectedHours > $maximumHours) {
             throw new InvalidArgumentException(
                 "Maximum booking duration is {$maximumHours} hour(s)."

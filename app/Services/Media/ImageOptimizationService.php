@@ -420,16 +420,23 @@ final class ImageOptimizationService
          * No medium folder.
          * No thumbnail folder.
          */
-        $webpPath = sprintf(
-            '%s/%s.webp',
-            $directory,
-            $uuid,
-        );
+        $encrypted = ($options['encrypt'] ?? false) === true;
+        if ($encrypted && ($disk !== 'local' || ($options['is_public'] ?? false))) {
+            throw new RuntimeException('Encrypted KYC must remain on private local storage.');
+        }
+        $storedBytes = $encrypted
+            ? \Illuminate\Support\Facades\Crypt::encryptString($webpBytes) : $webpBytes;
+        if ($encrypted) {
+            $options['metadata'] = array_merge((array) ($options['metadata'] ?? []), [
+                'encrypted' => true, 'encrypted_size' => strlen($storedBytes),
+            ]);
+        }
+        $webpPath = sprintf('%s/%s.%s', $directory, $uuid, $encrypted ? 'enc' : 'webp');
 
         $this->storeBytes(
             disk: $disk,
             path: $webpPath,
-            contents: $webpBytes,
+            contents: $storedBytes,
             isPublic: (bool) (
                 $options['is_public']
                 ?? !$mediaType->isDocument()

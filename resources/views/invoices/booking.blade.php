@@ -844,6 +844,17 @@
                         <td>{{ $money($paidAmount) }}</td>
                     </tr>
 
+                    @if($isSelfDrive && $showRow($fare['security_refunded'] ?? 0))
+                        <tr>
+                            <td>Security Refunded</td>
+                            <td>{{ $money($fare['security_refunded']) }}</td>
+                        </tr>
+                        <tr>
+                            <td>Net Amount Retained</td>
+                            <td>{{ $money($fare['net_amount_retained'] ?? max(0, $paidAmount - $fare['security_refunded'])) }}</td>
+                        </tr>
+                    @endif
+
                     @if($showRow($remainingAmount))
                         <tr class="balance-row">
                             <td>Remaining Amount</td>

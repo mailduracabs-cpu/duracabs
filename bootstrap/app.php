@@ -17,6 +17,8 @@ return Application::configure(basePath: dirname(__DIR__))
     ])
     ->withMiddleware(function (Middleware $middleware): void {
         $middleware->append(HandleCors::class);
+        $middleware->api(prepend: [\App\Http\Middleware\RestrictCustomerAppToken::class]);
+        $middleware->web(prepend: [\App\Http\Middleware\RestrictCustomerAppToken::class]);
         $middleware->web(append: [
             \App\Http\Middleware\CookieConsent::class,
         ]);

@@ -8,14 +8,15 @@
 
     $lat = $latest?->customer_live_lat;
     $lng = $latest?->customer_live_lng;
-    $sharing = (bool) ($latest?->location_sharing_enabled ?? false);
+    $locationState = $latest?->customerLiveLocationState();
+    $sharing = $locationState === 'ready' && $latest->location_sharing_enabled;
     $updatedAt = $latest?->customer_live_location_updated_at
         ? \Carbon\Carbon::parse($latest->customer_live_location_updated_at)
         : null;
 
     $ageSeconds = $updatedAt ? $updatedAt->diffInSeconds(now()) : null;
     $fresh = $sharing && $lat !== null && $lng !== null
-        && $ageSeconds !== null && $ageSeconds <= 120;
+        && $ageSeconds !== null && $ageSeconds <= 45;
 
     $statusText = ! $sharing
         ? 'OFFLINE'
@@ -25,12 +26,12 @@
         ? '#64748b'
         : ($fresh ? '#16a34a' : '#f59e0b');
 
-    $mapsUrl = ($lat !== null && $lng !== null)
+    $mapsUrl = $fresh
         ? 'https://www.google.com/maps/search/?api=1&query='
             . urlencode($lat . ',' . $lng)
         : null;
 
-    $embedUrl = ($lat !== null && $lng !== null)
+    $embedUrl = $fresh
         ? 'https://maps.google.com/maps?q='
             . urlencode($lat . ',' . $lng)
             . '&z=16&output=embed'
@@ -72,7 +73,9 @@
                 <div style="font-size:38px;margin-bottom:8px;">📍</div>
                 <div style="font-weight:800;color:#334155;">Waiting for live location</div>
                 <div style="font-size:13px;margin-top:5px;">
-                    Location will appear after the running trip starts sending GPS updates.
+                    {{ $locationState === 'waiting_for_vendor'
+                        ? 'Location sharing can start once the vendor accepts this booking.'
+                        : 'Location appears when the customer allows sharing and keeps the app open.' }}
                 </div>
             </div>
         </div>
@@ -82,7 +85,7 @@
         <div style="padding:12px;border-radius:12px;background:#f8fafc;">
             <div style="font-size:12px;color:#64748b;">Current Coordinates</div>
             <div style="font-weight:800;color:#0f172a;margin-top:3px;">
-                @if ($lat !== null && $lng !== null)
+                @if ($fresh)
                     {{ number_format((float) $lat, 7, '.', '') }},
                     {{ number_format((float) $lng, 7, '.', '') }}
                 @else
@@ -101,7 +104,7 @@
         <div style="padding:12px;border-radius:12px;background:#f8fafc;">
             <div style="font-size:12px;color:#64748b;">Location Sharing</div>
             <div style="font-weight:800;color:{{ $sharing ? '#16a34a' : '#64748b' }};margin-top:3px;">
-                {{ $sharing ? 'Active' : 'Stopped' }}
+                {{ $fresh ? 'Active' : ($sharing ? 'Waiting for update' : 'Stopped') }}
             </div>
         </div>
     </div>

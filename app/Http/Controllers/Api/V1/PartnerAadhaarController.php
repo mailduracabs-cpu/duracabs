@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\V1;
 use App\Models\PartnerAadhaarIdentity;
 use App\Models\PartnerAadhaarSession;
 use App\Services\Identity\AadhaarIdentityParser;
+use App\Services\Identity\DigiLockerDirectClient;
 use App\Services\Identity\IdentityProviderException;
 use App\Services\Identity\SandboxIdentityClient;
 use Illuminate\Http\Request;
@@ -32,8 +33,22 @@ final class PartnerAadhaarController extends PartnerController
 
     private function ownerKey(int $id, string $env): string { return 'partner-aadhaar:'.$env.':'.$id; }
 
-    public function status(Request $r, SandboxIdentityClient $client)
+    /** Provider chosen in config/partner_identity.php (PARTNER_AADHAAR_PROVIDER = sandbox | digilocker). */
+    private function client(): SandboxIdentityClient|DigiLockerDirectClient
     {
+        return config('partner_identity.provider') === 'digilocker'
+            ? app(DigiLockerDirectClient::class)
+            : app(SandboxIdentityClient::class);
+    }
+
+    private function providerEnabled(SandboxIdentityClient|DigiLockerDirectClient $client): bool
+    {
+        return $client instanceof DigiLockerDirectClient ? $client->enabled() : (bool) config('sandbox_identity.enabled');
+    }
+
+    public function status(Request $r)
+    {
+        $client = $this->client();
         $profile = $this->authenticatedProfile($r); // Does not require admin approval.
         return $this->attempt(function () use ($profile, $client) {
             $env = $client->environment();
@@ -41,7 +56,7 @@ final class PartnerAadhaarController extends PartnerController
             $pending = PartnerAadhaarSession::where('profile_id',$profile->id)->where('environment',$env)
                 ->where('status','pending')->where('expires_at','>',now())->latest()->first();
             $data = [
-                'enabled'=>(bool) config('sandbox_identity.enabled'), 'environment'=>$env,
+                'enabled'=>$this->providerEnabled($client), 'environment'=>$env,
                 'status'=>$identity ? ($env==='live'?'verified':'test_verified') : 'not_verified',
                 'verified_at'=>$identity?->verified_at?->toIso8601String(),
                 'identity'=>$identity?->identity,
@@ -52,8 +67,9 @@ final class PartnerAadhaarController extends PartnerController
         });
     }
 
-    public function start(Request $r, SandboxIdentityClient $client)
+    public function start(Request $r)
     {
+        $client = $this->client();
         $profile = $this->authenticatedProfile($r);
         $r->validate(['consent'=>['required','accepted'],'consent_version'=>['required','in:2026-11-06-v1']]);
         return $this->attempt(function () use ($r,$profile,$client) {
@@ -85,8 +101,9 @@ final class PartnerAadhaarController extends PartnerController
         });
     }
 
-    public function sync(Request $r, SandboxIdentityClient $client, AadhaarIdentityParser $parser, string $sessionId)
+    public function sync(Request $r, AadhaarIdentityParser $parser, string $sessionId)
     {
+        $client = $this->client();
         $profile = $this->authenticatedProfile($r);
         return $this->attempt(function () use ($profile,$client,$parser,$sessionId) {
             $env = $client->environment();

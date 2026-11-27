@@ -33,9 +33,9 @@ class SelfDriveBookingService
     }
 
     /**
-     * Stage a self-drive payment checkout; create the booking only after verified capture.
+     * Stage a customer checkout or create an unpaid reservation for authorized staff.
      */
-    public function create(array $data, ?User $authenticatedUser = null): array
+    public function create(array $data, ?User $authenticatedUser = null, bool $staffBooking = false, ?SelfDriveBooking $staffEdit = null): array
     {
         if (! Schema::hasTable('self_drive_bookings')) {
             return $this->failure('Self drive bookings table not found.', 500);
@@ -47,8 +47,10 @@ class SelfDriveBookingService
             return $this->failure('Customer not found. Please login again.', 401);
         }
 
-        $this->updateCustomerProfile($customer, $data);
-        $customer->refresh();
+        if (! $staffBooking) {
+            $this->updateCustomerProfile($customer, $data);
+            $customer->refresh();
+        }
 
         if (method_exists($customer, 'hasBasicDetails') && ! $customer->hasBasicDetails()) {
             $nextStep = method_exists($customer, 'nextRequiredStep')
@@ -62,7 +64,7 @@ class SelfDriveBookingService
         }
 
         try {
-            [$start, $end] = $this->parseBookingDates($data);
+            [$start, $end] = $this->parseBookingDates($data, allowPast: $staffBooking);
         } catch (Throwable $exception) {
             return $this->failure($exception->getMessage(), 422);
         }
@@ -85,7 +87,9 @@ class SelfDriveBookingService
                 $customer,
                 $vehicleId,
                 $start,
-                $end
+                $end,
+                $staffBooking,
+                $staffEdit
             ): array {
                 /** @var Vehicle|null $vehicle */
                 $vehicle = Vehicle::query()
@@ -101,7 +105,7 @@ class SelfDriveBookingService
                     return $this->failure('Vehicle not available.', 404);
                 }
 
-                if (! $this->isVehicleBookable($vehicle)) {
+                if (! $this->isVehicleBookable($vehicle) || ($staffBooking && ! $vehicle->transporter?->status)) {
                     return $this->failure('Vehicle is currently inactive or not approved.', 422);
                 }
 
@@ -109,10 +113,11 @@ class SelfDriveBookingService
                     $data,
                     [
                         'vehicle_id' => $vehicle->id,
+                        'exclude_booking_id' => $staffEdit?->id,
                         'start_datetime' => $start->toDateTimeString(),
                         'end_datetime' => $end->toDateTimeString(),
                     ]
-                ));
+                ), allowPast: $staffBooking, lockConflicts: true);
 
                 if (! ($availability['status'] ?? false)) {
                     return $availability;
@@ -125,7 +130,7 @@ class SelfDriveBookingService
                     end: $end
                 );
 
-                if ($recent) {
+                if ($recent && ! $staffBooking) {
                     return [
                         'status' => true,
                         'message' => 'Booking already submitted.',
@@ -153,7 +158,7 @@ class SelfDriveBookingService
                     'pickup_longitude' => $this->nullableFloat($data['pickup_longitude'] ?? null),
                     'start_datetime' => $start,
                     'end_datetime' => $end,
-                    'booked_hours' => $pricing['chargeable_hours'],
+                    'booked_hours' => $pricing['selected_hours'],
                     'hourly_price' => $pricing['hourly_price'],
                     'minimum_booking_hours' => $pricing['minimum_hours'],
                     'security_deposit' => $pricing['security_deposit'],
@@ -174,8 +179,24 @@ class SelfDriveBookingService
                     'payment_completed_at' => $payment['payment_completed_at'],
                 ];
 
+                if ($staffBooking) {
+                    // A staff member has already checked availability and accepted
+                    // the customer's reservation. Do not ask for a second admin or
+                    // vendor approval before the customer can complete KYC.
+                    $bookingData = array_merge($bookingData, [
+                        'status' => SelfDriveBooking::STATUS_CONFIRMED,
+                        // Keep payment collection pending; confirmation here means
+                        // availability approval, not a successful payment.
+                        'booking_status' => 'pending_payment',
+                        'vendor_confirmation_status' => 'confirmed',
+                        'vendor_confirmed_at' => now(),
+                        'booking_confirmed_at' => now(),
+                    ]);
+                }
+
                 $bookingData = $this->withOptionalColumns($bookingData, [
                     'self_drive_vehicle_id' => $vehicle->id,
+                    'customer_pickup_required' => ($data['booking_type'] ?? 'car') === 'car',
                     'customer_name' => $data['customer_name'] ?? $customer->name,
                     'customer_mobile' => $data['customer_mobile']
                         ?? $data['mobile']
@@ -217,8 +238,34 @@ class SelfDriveBookingService
                 ]);
 
                 /** @var SelfDriveBooking $booking */
-                $booking = new SelfDriveBooking();
+                $booking = $staffEdit ?? new SelfDriveBooking();
+                if ($staffBooking && $staffEdit) {
+                    unset($bookingData['booking_no']);
+                    $bookingData['manual_price'] = 0;
+                    $bookingData['final_amount'] = 0;
+                    $bookingData['staff_fare_override_reason'] = null;
+                    $changeVehicle = (int) $booking->vehicle_id !== (int) $vehicle->id;
+                    $booking->forceFill($bookingData);
+                    if ($changeVehicle) {
+                        // A still-unpaid reservation uses the replacement vehicle's payout terms.
+                        $booking->partner_payout_terms = $vehicle->partnerPayoutTerms();
+                    }
+                    $booking->syncVehicleData();
+                    $booking->syncDuration();
+                    $booking->syncPayment();
+                    $booking->saveQuietly();
+                    return ['status' => true, 'code' => 200, 'data' => ['id' => $booking->id]];
+                }
                 $booking->forceFill($bookingData);
+                if ($staffBooking) {
+                    // The staff payment link is reconciled against this unpaid reservation.
+                    $booking->save();
+                    return [
+                        'status' => true, 'code' => 201,
+                        'data' => ['id' => $booking->id],
+                    ];
+                }
+
                 $checkout = app(BookingPaymentCheckoutService::class)->stage(
                     $customer->id, 'self_drive', ['attributes' => $booking->getAttributes()],
                     (float) $pricing['payable_amount'], $payment['payment_type'],
@@ -252,6 +299,10 @@ class SelfDriveBookingService
 
             return $result;
         } catch (Throwable $exception) {
+            if ($staffBooking) {
+                throw $exception;
+            }
+
             Log::error('Self drive booking creation failed.', [
                 'customer_id' => $customer->id,
                 'vehicle_id' => $vehicleId,
@@ -273,61 +324,31 @@ class SelfDriveBookingService
     public function checkAvailability(array $data): array
     {
         $availability = $this->availabilityService->check($data);
-        $availabilityCode = (int) ($availability['code'] ?? 422);
-
-        // Booking conflict is a valid availability response for existing
-        // Flutter and website clients: request succeeded, vehicle is false.
-        if (! ($availability['status'] ?? false) && $availabilityCode !== 409) {
+        if (! ($availability['status'] ?? false)) {
             return $availability;
         }
 
-        try {
-            [$start, $end] = $this->parseBookingDates($data);
-        } catch (Throwable $exception) {
-            return $this->failure($exception->getMessage(), 422);
-        }
-
-        $vehicleId = (int) ($data['vehicle_id'] ?? 0);
-        $vehicle = Vehicle::query()->find($vehicleId);
-
+        $vehicle = Vehicle::query()->find((int) $data['vehicle_id']);
         if (! $vehicle) {
             return $this->failure('Vehicle not available.', 404);
         }
 
         try {
-            try {
-                $pricing = $this->pricingService->calculate($vehicle, $start, $end, $data);
-            } catch (Throwable $exception) {
-                return $this->failure($exception->getMessage(), 422);
-            }
-        } catch (Throwable $exception) {
+            [$start, $end] = $this->availabilityService->dateRange($data);
+            $pricing = $this->pricingService->calculate($vehicle, $start, $end);
+        } catch (\InvalidArgumentException $exception) {
             return $this->failure($exception->getMessage(), 422);
         }
 
-        $availabilityData = (array) ($availability['data'] ?? []);
-        $available = (bool) ($availabilityData['available'] ?? false);
+        // Quote the same base rent that booking creation uses. The dates in
+        // availability still refer to the requested slot, not the billing floor.
+        $availability['data'] = array_merge($availability['data'], [
+            'estimated_rent' => $pricing['rent'],
+            'security_deposit' => $pricing['security_deposit'],
+            'payable_amount' => $pricing['payable_amount'],
+        ]);
 
-        return [
-            'status' => true,
-            'message' => (string) ($availability['message'] ?? (
-                $available
-                    ? 'Vehicle is available.'
-                    : 'Vehicle is already booked for the selected time.'
-            )),
-            'code' => 200,
-            'data' => array_merge($availabilityData, [
-                'vehicle_id' => $vehicleId,
-                'available' => $available,
-                'start_datetime' => $start->toDateTimeString(),
-                'end_datetime' => $end->toDateTimeString(),
-                'selected_hours' => $pricing['selected_hours'],
-                'chargeable_hours' => $pricing['chargeable_hours'],
-                'hourly_price' => $pricing['hourly_price'],
-                'estimated_rent' => $pricing['rent'],
-                'security_deposit' => $pricing['security_deposit'],
-                'payable_amount' => $pricing['payable_amount'],
-            ]),
-        ];
+        return $availability;
     }
 
     public function pendingBooking(array $data, ?User $authenticatedUser = null): array
@@ -366,18 +387,30 @@ class SelfDriveBookingService
             return $this->failure('Self drive booking not found.', 404);
         }
 
+        $data = $this->formatBooking($booking);
+        $gallery = $booking->vehicle?->gallery_images ?? [];
+        $data['vehicle_gallery_images'] = $gallery;
+        $data['vehicle_image'] = $gallery[0]['url'] ?? $data['vehicle_image'];
+
         return [
             'status' => true,
             'message' => 'Self drive booking details loaded.',
             'code' => 200,
-            'data' => $this->formatBooking($booking),
+            'data' => $data,
         ];
     }
 
-    public function vendorConfirm(int|string $bookingId): array
+    public function vendorConfirm(int|string $bookingId, User $actor): array
     {
         try {
-            $booking = DB::transaction(function () use ($bookingId): ?SelfDriveBooking {
+            $acceptedNow = false;
+            $booking = DB::transaction(function () use ($bookingId, $actor, &$acceptedNow): ?SelfDriveBooking {
+                $acceptedNow = false;
+                $vehicleId = SelfDriveBooking::query()->whereKey($bookingId)->value('vehicle_id');
+                if ($vehicleId) {
+                    // Match checkout's vehicle-first lock order.
+                    Vehicle::query()->whereKey($vehicleId)->lockForUpdate()->first();
+                }
                 $booking = SelfDriveBooking::query()
                     ->lockForUpdate()
                     ->find($bookingId);
@@ -386,12 +419,39 @@ class SelfDriveBookingService
                     return null;
                 }
 
+                $vendorId = $booking->transporter_profile_id
+                    ? $booking->transporter?->user_id
+                    : $booking->vehicle?->user_id;
+                if (! $actor->canUseAdminLogin()
+                    && ((int) $vendorId !== (int) $actor->id || ! $actor->canUseTransporterLogin())) {
+                    return null;
+                }
+
+                if ($booking->booking_status === 'pending_payment') {
+                    throw new \RuntimeException('Confirm the payment before approving this booking.');
+                }
+
                 if (in_array($booking->vendor_confirmation_status, ['confirmed'], true)) {
                     return $booking;
                 }
 
-                if (in_array($booking->booking_status, ['cancelled', 'rejected', 'completed'], true)) {
+                if ($booking->isTerminal() || in_array($booking->booking_status, ['pending_payment', 'payment_pending'], true)) {
                     throw new \RuntimeException('This booking cannot be confirmed.');
+                }
+
+                if (CustomerSelfDriveHandover::required($booking)
+                    && ((int) $booking->vehicle_id !== (int) $vehicleId
+                        || ! $booking->vehicle
+                        || ! $this->isVehicleBookable($booking->vehicle)
+                        || (float) $booking->paid_amount <= 0
+                        || ! in_array($booking->payment_status, ['paid', 'partial'], true)
+                        || ! $booking->start_datetime || ! $booking->end_datetime
+                        || $booking->end_datetime->isPast()
+                        || ! $this->availabilityService->isAvailable(
+                            (int) $booking->vehicle_id, $booking->start_datetime,
+                            $booking->end_datetime, (int) $booking->id
+                        ))) {
+                    throw new \RuntimeException('This car is no longer available for the booked dates.');
                 }
 
                 $customer = User::query()->find($booking->customer_id);
@@ -413,6 +473,7 @@ class SelfDriveBookingService
                     'booking_confirmed_at' => now(),
                 ])->save();
 
+                $acceptedNow = true;
                 return $booking->fresh(['vehicle', 'customer']);
             }, 3);
 
@@ -420,13 +481,15 @@ class SelfDriveBookingService
                 return $this->failure('Booking not found.', 404);
             }
 
-            $this->notifyBookingEvent('self_drive_vendor_confirmed', $booking);
+            if ($acceptedNow) {
+                $this->notifyBookingEvent('self_drive_vendor_confirmed', $booking);
+            }
 
             return [
                 'status' => true,
-                'message' => 'Booking confirmed by vendor.',
+                'message' => 'Booking accepted.',
                 'code' => 200,
-                'data' => $this->formatBooking($booking),
+                'data' => ['id' => $booking->id, 'vendor_confirmation_status' => 'confirmed'],
             ];
         } catch (Throwable $exception) {
             return $this->failure($exception->getMessage(), 422, $exception);
@@ -472,7 +535,9 @@ class SelfDriveBookingService
                 'status' => true,
                 'message' => 'Booking rejected by vendor.',
                 'code' => 200,
-                'data' => $this->formatBooking($booking),
+                'data' => CustomerSelfDriveHandover::required($booking)
+                    ? ['id' => $booking->id, 'vendor_confirmation_status' => 'rejected']
+                    : $this->formatBooking($booking),
             ];
         } catch (Throwable $exception) {
             return $this->failure($exception->getMessage(), 422, $exception);
@@ -624,7 +689,7 @@ class SelfDriveBookingService
             ->first();
     }
 
-    private function parseBookingDates(array $data): array
+    private function parseBookingDates(array $data, bool $allowPast = false): array
     {
         $startDate = trim((string) ($data['start_date'] ?? ''));
         $startTime = trim((string) ($data['start_time'] ?? ''));
@@ -642,7 +707,7 @@ class SelfDriveBookingService
             throw new \InvalidArgumentException('End date and time must be after start date and time.');
         }
 
-        if ($start->lessThan(now()->subMinutes(5))) {
+        if (!$allowPast && $start->lessThan(now()->subMinutes(5))) {
             throw new \InvalidArgumentException('Start date and time cannot be in the past.');
         }
 
@@ -821,6 +886,8 @@ class SelfDriveBookingService
             'start_datetime' => optional($booking->start_datetime)->toDateTimeString(),
             'end_datetime' => optional($booking->end_datetime)->toDateTimeString(),
             'booked_hours' => (int) $booking->booked_hours,
+            'selected_hours' => (int) $booking->booked_hours,
+            'chargeable_hours' => max((int) $booking->booked_hours, (int) $booking->minimum_booking_hours),
             'minimum_booking_hours' => (int) $booking->minimum_booking_hours,
             'hourly_price' => (float) $booking->hourly_price,
             'total_days' => (int) $booking->total_days,
@@ -840,6 +907,8 @@ class SelfDriveBookingService
             'payment_reference' => $booking->payment_reference,
             'status' => $booking->status,
             'booking_status' => $booking->booking_status,
+            'live_location_eligible' => $booking->canShareCustomerLiveLocation(),
+            'live_location_state' => $booking->customerLiveLocationState(),
             'vendor_confirmation_status' => $booking->vendor_confirmation_status,
             'document_status' => $booking->document_status,
             'created_at' => optional($booking->created_at)->toDateTimeString(),
@@ -854,7 +923,26 @@ class SelfDriveBookingService
                 : null,
         ];
 
-        if (! empty($booking->pickup_otp_verified_at)) {
+        if (CustomerSelfDriveHandover::required($booking)) {
+            $approved = CustomerSelfDriveHandover::kycApproved($booking, $customer);
+            $data['customer_pickup_required'] = true;
+            $data['pickup_location_available'] = $approved;
+            $data['can_customer_pickup'] = CustomerSelfDriveHandover::canPickup($booking, $customer);
+            $data['can_upload_pickup_photos'] = $data['can_customer_pickup'];
+            $data['pickup_images_uploaded'] = CustomerSelfDriveHandover::hasPickupPhotos($booking);
+            $data['trip_started'] = $booking->isRunning();
+
+            $data['can_customer_pickup'] = CustomerSelfDriveHandover::canPickup($booking, $customer);
+            $data['can_upload_pickup_photos'] = CustomerSelfDriveHandover::canPickup($booking, $customer);
+            $data['pickup_images_uploaded'] = CustomerSelfDriveHandover::hasPickupPhotos($booking);
+            $data['trip_started'] = $booking->isRunning();
+
+            if (! $approved) {
+                $data['pickup_location'] = $data['pickup_latitude'] = $data['pickup_longitude'] = null;
+            }
+        }
+
+        if (CustomerSelfDriveHandover::documentsUnlocked($booking)) {
             $data['vehicle_number'] = $vehicle?->vehicle_number;
         }
 
@@ -887,17 +975,17 @@ class SelfDriveBookingService
         return $data;
     }
 
-    public function notifyVerifiedCreation(SelfDriveBooking $booking): void
+    public function notifyVerifiedCreation(SelfDriveBooking $booking, bool $includeCustomer = true): void
     {
         if ((float) $booking->paid_amount <= 0) {
             return;
         }
 
-        $this->sendBookingReceivedWhatsApp($booking);
+        $this->sendBookingReceivedWhatsApp($booking, $includeCustomer);
         $this->notifyBookingEvent('self_drive_booking_created', $booking);
     }
 
-    private function sendBookingReceivedWhatsApp(SelfDriveBooking $booking): void
+    private function sendBookingReceivedWhatsApp(SelfDriveBooking $booking, bool $includeCustomer): void
     {
         try {
             $booking->loadMissing(['customer', 'vehicle', 'transporter']);
@@ -919,7 +1007,7 @@ class SelfDriveBookingService
             $result = WhatsAppService::dispatchEvent('selfdrive.booking.received', [
                 'booking_id' => (string) ($booking->booking_no ?: $booking->id),
                 'customer_name' => $booking->customer?->name ?: 'Customer',
-                'customer_mobile' => $booking->customer?->mobile,
+                'customer_mobile' => $includeCustomer ? $booking->customer?->mobile : null,
                 'vendor_name' => $partner?->company_name ?: ($partnerUser?->name ?: 'Vehicle Partner'),
                 'vendor_mobile' => $vendorMobile,
                 'vehicle_name' => $vehicle?->display_name ?: 'Self Drive Vehicle',
@@ -1037,7 +1125,7 @@ class SelfDriveBookingService
             ],
             'self_drive_vendor_confirmed' => [
                 'Self Drive Booking Confirmed',
-                "Your booking {$bookingNo} has been confirmed by the vehicle partner.",
+                "Your Self Drive booking {$bookingNo} has been accepted. Open the Dura Cabs app to see the next step.",
             ],
             'self_drive_vendor_rejected' => [
                 'Self Drive Booking Update',

@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\SelfDriveBooking;
+use App\Models\Order;
 use App\Models\Vehicle;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
@@ -12,10 +13,15 @@ class SelfDriveAvailabilityService
 {
     private const DEFAULT_SERVICE_RADIUS_KM = 40.0;
 
-    public function check(array $data): array
+    public function __construct(
+        private readonly SelfDrivePricingService $pricingService = new SelfDrivePricingService(),
+    ) {
+    }
+
+    public function check(array $data, bool $allowPast = false, bool $lockConflicts = false): array
     {
         try {
-            [$start, $end] = $this->dateRange($data);
+            [$start, $end] = $this->dateRange($data, $allowPast);
         } catch (InvalidArgumentException $exception) {
             return $this->failure($exception->getMessage(), 422);
         }
@@ -40,22 +46,6 @@ class SelfDriveAvailabilityService
         $minimumHours = max(1, (int) ($vehicle->minimum_booking_hours ?? 1));
         $selectedHours = $this->selectedHours($start, $end);
 
-        if ($selectedHours < $minimumHours) {
-            return $this->failure(
-                "Minimum booking duration is {$minimumHours} hour(s).",
-                422,
-                [
-                    'available' => false,
-                    'vehicle_id' => $vehicle->id,
-                    'reason_code' => 'minimum_duration_not_met',
-                    'minimum_booking_hours' => $minimumHours,
-                    'selected_hours' => $selectedHours,
-                    'start_datetime' => $start->toIso8601String(),
-                    'end_datetime' => $end->toIso8601String(),
-                ]
-            );
-        }
-
         $maximumHours = (int) ($vehicle->maximum_booking_hours ?? 0);
 
         if ($maximumHours > 0 && $selectedHours > $maximumHours) {
@@ -78,14 +68,7 @@ class SelfDriveAvailabilityService
             ? (int) $data['exclude_booking_id']
             : null;
 
-        $conflict = $this->conflictingBooking(
-            vehicleId: $vehicle->id,
-            start: $start,
-            end: $end,
-            excludeBookingId: $excludeBookingId
-        );
-
-        if ($conflict) {
+        if (!$this->isAvailable($vehicle->id, $start, $end, $excludeBookingId, $lockConflicts)) {
             return $this->failure(
                 'Vehicle is unavailable for the selected period.',
                 409,
@@ -97,7 +80,8 @@ class SelfDriveAvailabilityService
                     'end_datetime' => $end->toIso8601String(),
                     'next_available_at' => $this->nextAvailableAt(
                         vehicleId: $vehicle->id,
-                        requestedEnd: $end,
+                        start: $start,
+                        end: $end,
                         excludeBookingId: $excludeBookingId
                     )?->toIso8601String(),
                 ]
@@ -145,10 +129,10 @@ class SelfDriveAvailabilityService
         );
     }
 
-    public function search(array $data): array
+    public function search(array $data, bool $allowPast = false): array
     {
         try {
-            [$start, $end] = $this->dateRange($data);
+            [$start, $end] = $this->dateRange($data, $allowPast);
         } catch (InvalidArgumentException $exception) {
             return $this->failure($exception->getMessage(), 422);
         }
@@ -182,22 +166,7 @@ class SelfDriveAvailabilityService
                     ->whereNotNull('pickup_latitude')
                     ->whereNotNull('pickup_longitude');
             })
-            ->whereDoesntHave(
-                'selfDriveBookings',
-                function (Builder $query) use ($start, $end, $data): void {
-                    $query
-                        ->activeBooking()
-                        ->overlapping($start, $end);
-
-                    if (! empty($data['exclude_booking_id'])) {
-                        $query->where(
-                            'id',
-                            '!=',
-                            (int) $data['exclude_booking_id']
-                        );
-                    }
-                }
-            );
+            ->availableForRentalPeriod($start, $end, $data['exclude_booking_id'] ?? null);
 
         $this->applySearchFilters($query, $data);
 
@@ -241,16 +210,8 @@ class SelfDriveAvailabilityService
                     return null;
                 }
 
-                $minimumHours = max(
-                    1,
-                    (int) ($vehicle->minimum_booking_hours ?? 1)
-                );
                 $selectedHours = $this->selectedHours($start, $end);
                 $maximumHours = (int) ($vehicle->maximum_booking_hours ?? 0);
-
-                if ($selectedHours < $minimumHours) {
-                    return null;
-                }
 
                 if ($maximumHours > 0 && $selectedHours > $maximumHours) {
                     return null;
@@ -373,7 +334,8 @@ class SelfDriveAvailabilityService
         int $vehicleId,
         Carbon|string $start,
         Carbon|string $end,
-        ?int $excludeBookingId = null
+        ?int $excludeBookingId = null,
+        bool $lockConflicts = false,
     ): bool {
         $startAt = $start instanceof Carbon
             ? $start->copy()
@@ -390,20 +352,24 @@ class SelfDriveAvailabilityService
             vehicleId: $vehicleId,
             start: $startAt,
             end: $endAt,
-            excludeBookingId: $excludeBookingId
-        );
+            excludeBookingId: $excludeBookingId,
+            lockConflicts: $lockConflicts,
+        ) && !Order::query()->where('vehicle_id', $vehicleId)->blockingRentalPeriod($startAt, $endAt)
+            ->when($lockConflicts, fn (Builder $query) => $query->lockForUpdate())
+            ->first(['id']);
     }
 
     public function conflictingBooking(
         int $vehicleId,
         Carbon $start,
         Carbon $end,
-        ?int $excludeBookingId = null
+        ?int $excludeBookingId = null,
+        bool $lockConflicts = false,
     ): ?SelfDriveBooking {
         return SelfDriveBooking::query()
             ->where('vehicle_id', $vehicleId)
-            ->activeBooking()
-            ->overlapping($start, $end)
+            ->blockingRentalPeriod($start, $end)
+            ->when($lockConflicts, fn (Builder $query) => $query->lockForUpdate())
             ->when(
                 $excludeBookingId,
                 fn (Builder $query) => $query->where(
@@ -428,7 +394,7 @@ class SelfDriveAvailabilityService
         return $this->check($data);
     }
 
-    public function dateRange(array $data): array
+    public function dateRange(array $data, bool $allowPast = false): array
     {
         try {
             $start = ! empty($data['start_datetime'])
@@ -456,7 +422,7 @@ class SelfDriveAvailabilityService
             );
         }
 
-        if ($start->lt(now()->subMinute())) {
+        if (!$allowPast && $start->lt(now()->subMinute())) {
             throw new InvalidArgumentException(
                 'Start time cannot be in the past.'
             );
@@ -490,7 +456,7 @@ class SelfDriveAvailabilityService
             * atan2(sqrt($a), sqrt(max(0, 1 - $a)));
     }
 
-    private function customerVisibleVehicleQuery(): Builder
+    public function customerVisibleVehicleQuery(): Builder
     {
         return Vehicle::query()
             ->availableForRental()
@@ -581,24 +547,26 @@ class SelfDriveAvailabilityService
 
     private function nextAvailableAt(
         int $vehicleId,
-        Carbon $requestedEnd,
-        ?int $excludeBookingId = null
+        Carbon $start,
+        Carbon $end,
+        ?int $excludeBookingId = null,
     ): ?Carbon {
-        $latestBlockingEnd = SelfDriveBooking::query()
+        $bookingEnd = SelfDriveBooking::query()
             ->where('vehicle_id', $vehicleId)
-            ->activeBooking()
-            ->where('start_datetime', '<', $requestedEnd)
-            ->when(
-                $excludeBookingId,
-                fn (Builder $query) => $query->where(
-                    'id',
-                    '!=',
-                    $excludeBookingId
-                )
-            )
-            ->max('end_datetime');
+            ->blockingRentalPeriod($start, $end)
+            ->when($excludeBookingId, fn (Builder $query) => $query->whereKeyNot($excludeBookingId))
+            ->selectRaw('MAX(CASE
+                WHEN trip_end_datetime IS NOT NULL
+                AND final_bill_generated_at IS NOT NULL
+                THEN trip_end_datetime
+                ELSE end_datetime
+            END) AS rental_end')
+            ->value('rental_end');
+        $order = Order::query()->where('vehicle_id', $vehicleId)->blockingRentalPeriod($start, $end)
+            ->orderByDesc('dateTo')->orderByDesc('endTime')->first(['dateTo', 'endTime']);
+        $latestEnd = max((string) $bookingEnd, $order ? $order->dateTo.' '.$order->endTime : '');
 
-        return $latestBlockingEnd ? Carbon::parse($latestBlockingEnd) : null;
+        return $latestEnd !== '' ? Carbon::parse($latestEnd)->addHours(2) : null;
     }
 
     private function homepageVehicleData(
@@ -659,10 +627,14 @@ class SelfDriveAvailabilityService
         string $pickupLocation,
         Carbon $start,
         Carbon $end
-    ): array {
+    ): ?array {
         $selectedHours = $this->selectedHours($start, $end);
         $minimumHours = max(1, (int) ($vehicle->minimum_booking_hours ?? 1));
-        $chargeableHours = max($selectedHours, $minimumHours);
+        try {
+            $pricing = $this->pricingService->calculate($vehicle, $start, $end);
+        } catch (InvalidArgumentException) {
+            return null; // This vehicle cannot be quoted for the selected slot.
+        }
 
         return [
             'id' => $vehicle->id,
@@ -693,11 +665,8 @@ class SelfDriveAvailabilityService
             'start_datetime' => $start->toIso8601String(),
             'end_datetime' => $end->toIso8601String(),
             'selected_hours' => $selectedHours,
-            'chargeable_hours' => $chargeableHours,
-            'estimated_amount' => round(
-                $chargeableHours * (float) ($vehicle->hourly_price ?? 0),
-                2
-            ),
+            'chargeable_hours' => $pricing['chargeable_hours'],
+            'estimated_amount' => $pricing['rent'],
             'partner' => [
                 'id' => $vehicle->transporter?->id,
                 'company_name' => $vehicle->transporter?->company_name,

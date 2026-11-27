@@ -13,3 +13,7 @@ Route::prefix('v1/partner/identity/aadhaar')->middleware(['auth:sanctum','App\Ht
 Route::get('v1/partner/identity/aadhaar/return', fn () => response()->view('partner.aadhaar-return')
     ->header('Cache-Control','no-store')->header('Referrer-Policy','no-referrer')
     ->header('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"));
+// DigiLocker (API Setu) callback: register this exact URL with DigiLocker as the redirect URI.
+// Only a server-side PKCE code exchange can mark a session as succeeded.
+Route::get('v1/partner/identity/aadhaar/digilocker/callback', \App\Http\Controllers\Api\V1\PartnerAadhaarDigiLockerCallback::class)
+    ->middleware('App\Http\Middleware\PartnerEndpointThrottle:30,1');

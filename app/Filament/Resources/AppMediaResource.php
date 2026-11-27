@@ -42,6 +42,11 @@ class AppMediaResource extends Resource
     protected static bool $shouldRegisterNavigation =
         true;
 
+    public static function canEdit(\Illuminate\Database\Eloquent\Model $record): bool
+    {
+        return ($record->metadata['encrypted'] ?? false) !== true && parent::canEdit($record);
+    }
+
     public static function form(Form $form): Form
     {
         return AppMediaForm::configure($form);

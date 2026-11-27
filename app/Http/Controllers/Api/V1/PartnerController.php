@@ -18,6 +18,7 @@ use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use App\Services\OtpService;
+use App\Services\StaffAccess;
 use App\Services\PartnerReviewLoginService;
 use App\Services\PartnerBookingOfferService;
 use Illuminate\Http\Request;
@@ -41,6 +42,38 @@ class PartnerController extends Controller
         return $profile;
     }
 
+    private function workspaceVendor(User $user): ?TransporterProfile
+    {
+        if (!StaffAccess::allowed($user) || !$user->canUseTransporterLogin()) {
+            return null;
+        }
+
+        $profiles = TransporterProfile::query()
+            ->where('user_id', $user->getKey())
+            ->limit(2)->get();
+
+        if ($profiles->count() !== 1) {
+            return null;
+        }
+
+        $profile = $profiles->first();
+
+        return $profile->isActive() && $profile->isVerified() && $profile->isVendor()
+            ? $profile : null;
+    }
+
+    private function staffWorkspaceData(User $user): array
+    {
+        $data = StaffAccess::profile($user);
+        $vendor = $this->workspaceVendor($user);
+
+        $data['can_switch_workspace'] = $vendor !== null;
+        $data['vendor_workspace'] = $vendor
+            ? $this->profileData($vendor) : null;
+
+        return $data;
+    }
+
     private function mobile(Request $request): string
     {
         // Accept national number, 91 prefix or +91 prefix, then validate strictly.
@@ -54,12 +87,19 @@ class PartnerController extends Controller
         return $raw;
     }
 
-    private function account(string $mobile): User
+    private function account(string $mobile, bool $staff): User
     {
-        $users = User::query()->where('mobile', $mobile)->limit(2)->get();
-        abort_unless($users->count() === 1, 403, 'Partner login unavailable. Contact admin to check your account.');
+        $numbers = $staff ? [$mobile, '91'.$mobile, '+91'.$mobile] : [$mobile];
+        $users = User::query()->whereIn('mobile', $numbers)->limit(2)->get();
+        abort_unless($users->count() === 1, 403, $staff
+            ? 'Staff login is unavailable. Contact your admin.'
+            : 'Partner login unavailable. Contact admin to check your account.');
         $user = $users->first();
-        $this->eligible($user);
+        if ($staff) {
+            abort_unless(StaffAccess::allowed($user) && $mobile !== PartnerReviewLoginService::MOBILE, 403, 'Staff access is unavailable.');
+        } else {
+            $this->eligible($user);
+        }
         return $user;
     }
 
@@ -76,14 +116,16 @@ class PartnerController extends Controller
     {
         $mobile = $this->mobile($request);
         $this->limit('send', $mobile, 5);
-        $user = $this->account($mobile);
+        $staff = $request->routeIs('staff.login.*');
+        $purpose = $staff ? 'staff_login' : self::PURPOSE;
+        $user = $this->account($mobile, $staff);
         // Shared lock also prevents concurrent verify/resend on this account.
         $lock = Cache::lock('partner:otp-lock:' . hash('sha256', $mobile), 120);
         abort_unless($lock->get(), 429, 'An OTP request is already processing. Try again shortly.');
         try {
             $result = $mobile === PartnerReviewLoginService::MOBILE
                 ? app(PartnerReviewLoginService::class)->send($user)
-                : $otp->sendPurposeOtp($mobile, self::PURPOSE, ['user_id' => $user->getKey()]);
+                : $otp->sendPurposeOtp($mobile, $purpose, ['user_id' => $user->getKey()]);
             if (!($result['status'] ?? false)) {
                 return response()->json(['status' => false, 'message' => $result['message'] ?? 'OTP delivery failed.'], 422);
             }
@@ -102,28 +144,38 @@ class PartnerController extends Controller
         $mobile = $this->mobile($request);
         $this->limit('verify', $mobile, 15);
         $request->validate(['otp' => ['required', 'string', 'regex:/^\d{4}$/'], 'verification_id' => ['required', 'uuid']]);
-        $user = $this->account($mobile);
+        $staff = $request->routeIs('staff.login.*');
+        $purpose = $staff ? 'staff_login' : self::PURPOSE;
+        $user = $this->account($mobile, $staff);
         $lock = Cache::lock('partner:otp-lock:' . hash('sha256', $mobile), 120);
         abort_unless($lock->get(), 429, 'An OTP request is already processing. Try again shortly.');
         try {
             $result = $mobile === PartnerReviewLoginService::MOBILE
                 ? app(PartnerReviewLoginService::class)->verify($user,
                     (string) $request->input('otp'), (string) $request->input('verification_id'))
-                : $otp->verifyPurposeOtp($mobile, self::PURPOSE,
+                : $otp->verifyPurposeOtp($mobile, $purpose,
                     (string) $request->input('otp'), (string) $request->input('verification_id'));
             if (!($result['status'] ?? false)) {
                 return response()->json(['status' => false, 'message' => $result['message'] ?? 'Invalid OTP.'], 422);
             }
             abort_unless((int) ($result['data']['payload']['user_id'] ?? 0) === (int) $user->getKey(), 403, 'Account changed. Request a new OTP.');
             $user->refresh();
-            $profile = $this->eligible($user);
-            $token = $user->createToken('duracabs_partner_app', [self::ABILITY]);
-            // Requires standard modern Sanctum personal_access_tokens.expires_at.
-            $token->accessToken->forceFill(['expires_at' => now()->addDays(30)])->save();
+            if ($staff) {
+                abort_unless(StaffAccess::allowed($user), 403);
+                $profileData = $this->staffWorkspaceData($user);
+                $abilities = ['staff:access'];
+                if ($profileData['can_switch_workspace']) {
+                    $abilities[] = self::ABILITY;
+                }
+                $token = $user->createToken(StaffAccess::TOKEN, $abilities, now()->addHours(12));
+            } else {
+                $profileData = $this->profileData($this->eligible($user));
+                $token = $user->createToken('duracabs_partner_app', [self::ABILITY], now()->addDays(30));
+            }
             return response()->json(['status' => true, 'data' => [
                 'token' => $token->plainTextToken,
                 'expires_at' => $token->accessToken->expires_at?->toIso8601String(),
-                'partner' => $this->profileData($profile),
+                'partner' => $profileData,
             ]]);
         } finally {
             $lock->release();
@@ -134,6 +186,15 @@ class PartnerController extends Controller
     {
         $user = $request->user();
         $token = $user?->currentAccessToken();
+        if ($token instanceof PersonalAccessToken
+            && $token->name === StaffAccess::TOKEN
+            && in_array(self::ABILITY, $token->abilities ?? [], true)) {
+            $staff = StaffAccess::user($request);
+            $profile = $this->workspaceVendor($staff);
+            abort_unless($profile, 403, 'Vendor workspace is unavailable.');
+            return $profile;
+        }
+
         // Require our scoped personal token; customer tokens and web sessions fail.
         abort_unless($token instanceof PersonalAccessToken
             && $token->name === 'duracabs_partner_app'
@@ -160,6 +221,10 @@ class PartnerController extends Controller
 
     public function me(Request $request)
     {
+        if ($request->user()?->currentAccessToken()?->name === StaffAccess::TOKEN) {
+            return response()->json(['status' => true, 'data' => $this->staffWorkspaceData(StaffAccess::user($request))]);
+        }
+
         return response()->json(['status' => true, 'data' => $this->profileData($this->authenticatedProfile($request))]);
     }
 
@@ -251,7 +316,7 @@ class PartnerController extends Controller
         $rows = collect($page->items());
         $customerKey = $role === 'vendor' ? 'user_id' : 'customer_id';
         $customers = User::query()->whereIn('id', $rows->pluck($customerKey)->filter())
-            ->get(['id', 'name', 'mobile'])->keyBy('id');
+            ->get(['id', 'name', 'mobile', 'kyc_status'])->keyBy('id');
         $vehicles = Vehicle::query()->whereIn('id', $rows->pluck('vehicle_id')->filter())
             ->with('frontMedia')->get()->keyBy('id');
         $drivers = $role === 'vendor' ? User::query()->whereIn('id', $rows->pluck('driver_id')->filter())
@@ -283,7 +348,14 @@ class PartnerController extends Controller
                 'saved_status' => $status,
                 'booking_status' => $workflow,
                 'customer_name' => $customer?->name,
-                'customer_mobile' => $customer?->mobile,
+                'customer_mobile' => $role === 'host' && ($row->customer_pickup_required ?? false) ? null : $customer?->mobile,
+                'customer_pickup_required' => $role === 'host' && (bool) ($row->customer_pickup_required ?? false),
+                'self_drive_can_accept' => $role === 'host' && (bool) ($row->customer_pickup_required ?? false)
+                    && $row->vendor_confirmation_status === 'pending' && $workflow === 'pending_vendor_confirmation',
+                'self_drive_chat_available' => $role === 'host' && (bool) ($row->customer_pickup_required ?? false)
+                    && $row->vendor_confirmation_status === 'confirmed' && ($customer?->isKycApproved() ?? false)
+                    && ! in_array($status, ['cancelled', 'rejected', 'failed', 'completed'], true),
+                'self_drive_call_available' => $role === 'host' && \App\Services\SelfDriveVoiceCall::configured(),
                 'vehicle_name' => $vehicle ? trim($vehicle->car_company_name . ' ' . $vehicle->model_name) : ($row->productName ?? null),
                 'vehicle_number' => $vehicle?->vehicle_number,
                 'image_url' => $vehicle ? $this->photoUrl($vehicle, 'front') : null,
@@ -313,6 +385,17 @@ class PartnerController extends Controller
             'items' => $items->values(), 'page' => $page->currentPage(),
             'last_page' => $page->lastPage(), 'total' => $page->total(),
         ]]);
+    }
+
+    public function acceptSelfDrive(Request $request, int $booking)
+    {
+        [$profile, $role] = $this->context($request);
+        abort_unless($role === 'host', 403);
+        $row = \App\Models\SelfDriveBooking::query()
+            ->where('transporter_profile_id', $profile->id)->where('booking_type', 'car')
+            ->where('customer_pickup_required', true)->findOrFail($booking);
+        $result = app(\App\Services\SelfDriveBookingService::class)->vendorConfirm($row->id, $request->user());
+        return response()->json($result, $result['code']);
     }
 
     public function acceptBooking(Request $request, int $booking)
@@ -1120,7 +1203,7 @@ class PartnerController extends Controller
     {
         // Permit logout even if admin disabled the profile during the session.
         $token = $request->user()?->currentAccessToken();
-        abort_unless($token instanceof PersonalAccessToken && $token->name === 'duracabs_partner_app', 403);
+        abort_unless($token instanceof PersonalAccessToken && in_array($token->name, ['duracabs_partner_app', StaffAccess::TOKEN], true), 403);
         $token->delete();
         return response()->json(['status' => true, 'message' => 'Logged out.']);
     }

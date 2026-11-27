@@ -610,6 +610,11 @@ class WhatsAppController extends BaseApiController
     public function webhook(Request $request): JsonResponse
     {
         $payload = $request->all();
+        $appSecret = (string) config('services.whatsapp.app_secret');
+        $hasValidSignature = $appSecret !== '' && hash_equals(
+            'sha256='.hash_hmac('sha256', $request->getContent(), $appSecret),
+            (string) $request->header('X-Hub-Signature-256'),
+        );
 
         Log::info('Meta WhatsApp webhook received', [
             'payload' => $payload,
@@ -625,7 +630,8 @@ class WhatsAppController extends BaseApiController
                     $value = $change['value'] ?? [];
 
                     $this->processStatuses(
-                        $value['statuses'] ?? []
+                        $value['statuses'] ?? [],
+                        $hasValidSignature,
                     );
 
                     $this->processIncomingMessages(
@@ -698,7 +704,7 @@ class WhatsAppController extends BaseApiController
     |--------------------------------------------------------------------------
     */
 
-    private function processStatuses(array $statuses): void
+    private function processStatuses(array $statuses, bool $hasValidSignature): void
     {
         foreach ($statuses as $statusData) {
             $messageId = $statusData['id'] ?? null;
@@ -718,6 +724,14 @@ class WhatsAppController extends BaseApiController
                 'pricing' => $pricing,
                 'errors' => $errors,
             ]);
+
+            if ($hasValidSignature && is_string($messageId) && is_string($status)) {
+                $code = $errors[0]['code'] ?? null;
+                \App\Services\StaffBookingWhatsApp::recordDelivery(
+                    $messageId, $status, (int) $timestamp,
+                    is_numeric($code) ? (string) $code : null,
+                );
+            }
 
             if ($status === 'failed') {
                 Log::error('Meta WhatsApp message failed', [

@@ -16,7 +16,7 @@ final class SandboxIdentityClient
         return $env;
     }
 
-    public function assertConfigured(): void
+    public function assertConfigured(bool $requirePartnerReturnUrl = true): void
     {
         $env = $this->environment();
         $key = (string) config('sandbox_identity.api_key');
@@ -30,6 +30,7 @@ final class SandboxIdentityClient
         if (!str_starts_with($key, 'key_'.$env.'_') || !str_starts_with($secret, 'secret_'.$env.'_')) {
             throw new IdentityProviderException('API credentials do not match SANDBOX_KYC_ENVIRONMENT='.$env.'. Use the matching '.$env.' key and secret.');
         }
+        if (!$requirePartnerReturnUrl) return;
         $redirect = (string) config('sandbox_identity.redirect_url');
         if (!filter_var($redirect, FILTER_VALIDATE_URL) || parse_url($redirect, PHP_URL_SCHEME) !== 'https' || parse_url($redirect, PHP_URL_USER) !== null) {
             throw new IdentityProviderException('A public HTTPS verification return URL must be configured.');
@@ -48,7 +49,7 @@ final class SandboxIdentityClient
 
     private function token(): string
     {
-        $this->assertConfigured();
+        $this->assertConfigured(false);
         $encrypted = Cache::get($this->tokenKey());
         if (is_string($encrypted)) return Crypt::decryptString($encrypted);
         try {
@@ -86,6 +87,15 @@ final class SandboxIdentityClient
         if ($response->status() === 401) Cache::forget($this->tokenKey());
         if (!$response->successful() || (int) $response->json('code') !== 200 || !is_array($response->json('data'))) {
             $status = $response->status();
+            if ($path === '/kyc/digilocker/sessions/init') {
+                logger()->warning('Sandbox DigiLocker session request failed', [
+                    'http_status' => $status,
+                    'provider_code' => $response->json('code'),
+                    'provider_message' => substr((string) $response->json('message'), 0, 200),
+                    'request_field_names' => array_keys($body),
+                ]);
+            }
+            if (str_contains($path, '/documents/')) logger()->warning('Sandbox DigiLocker document fetch failed', ['http_status' => $status, 'provider_code' => $response->json('code'), 'provider_message' => substr((string) $response->json('message'), 0, 150)]);
             $message = match ($status) {
                 401, 403 => 'Verification service access is unavailable. Ask admin to check credentials and DigiLocker activation.',
                 402, 422 => 'Verification could not start. Ask admin to check the API plan and wallet.',
@@ -105,6 +115,7 @@ final class SandboxIdentityClient
 
     public function initiate(): array
     {
+        $this->assertConfigured();
         return $this->call('POST', '/kyc/digilocker/sessions/init', [
             '@entity' => 'in.co.sandbox.kyc.digilocker.session.request',
             'flow' => 'signin',

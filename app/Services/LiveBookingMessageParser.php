@@ -6,6 +6,12 @@ final class LiveBookingMessageParser {
   private static function normalizeBookingShorthand(string $text): string {
    // WhatsApp emphasis is formatting, including an underscore immediately before a clock.
    $text=LiveBookingEvidenceValidator::normalizeSource($text);
+    // Normalize common WhatsApp requirement spelling mistakes.
+    $text=(string)preg_replace(
+        '/\b(?:reqwaid|requaid|reqired|requried|reqwired)\b/iu',
+        'required',
+        $text
+    );
    $text=(string)preg_replace('/\b(?:picup|pikup)\b/iu','pickup',$text);
    $text=(string)preg_replace('/\b(?:drope)\b/iu','drop',$text);
    $text=(string)preg_replace('/\b(?:disire|dezire|desire)\b/iu','dzire',$text);
@@ -18,7 +24,7 @@ final class LiveBookingMessageParser {
  // Read explicit Pickup/Drop fields independently of presentation and line breaks.
  // Digits are valid location content (e.g. Rohini Sector 10), not a time.
  private static function labelledLocations(string $text): ?array {
-  $label='(?:pick\\s*up|drop|cab(?:\\s+type)?|car(?:\\s+type)?|vehicle(?:\\s+type)?|taxi|trip(?:\\s+type)?|time|date|fare|amount|note|not|contact|mobile|phone)';
+  $label='(?:pick\\s*up|drop|cab(?:\\s+type)?|car(?:\\s+type)?|vehicle(?:\\s+type)?|taxi|trip(?:\\s+type)?|time|date|fare|price|rate|rent|amount|note|not|contact|call|mobile|phone|whatsapp)';
   $value='[\\s.=:>\\-–—]*([^\\r\\n]+?)(?=\\s*[^\\p{L}\\p{M}\\p{N}\\r\\n]*\\b'.$label.'\\b|\\r?\\n|$)';
   if(!preg_match('/\\bpick\\s*up(?:\\s+(?:city|location))?\\b'.$value.'/iu',$text,$pick)
    ||!preg_match('/\\bdrop(?:\\s+(?:city|location))?\\b'.$value.'/iu',$text,$drop))return null;
@@ -51,6 +57,8 @@ final class LiveBookingMessageParser {
   // Ignore common shorthand such as "w/c" (with carrier) while locating the route.
   $routeSource=preg_replace('/\bw[ \t]*\/[ \t]*c\b/iu',' ',$routeSource);
   // Labelled routes must stay on their own lines; never absorb fare/car/footer text.
+  // Normalize punctuation between pickup city and route connector.
+  $routeSource=preg_replace('/[ \\t]*[,;]+[ \\t]*(?=(?:to|se|से)\\b)/iu',' ',$routeSource);
   $labelled=str_replace(['*','_','~'],'',$routeSource);
   $cityLine='/^[^\p{L}\p{N}\r\n]*%s(?:[ \t]+(?:city|location))?[ \t:=-]*([\p{L}][\p{L} .\-]{1,79}?)(?:[ \t]*\+[ \t]*\d{1,2})?[ \t]*$/imu';
    $explicitLocations=self::labelledLocations($routeSource);
@@ -82,6 +90,19 @@ final class LiveBookingMessageParser {
    if(count($parts)>=3)for($i=count($parts)-1;$i>=0;$i--)if(!preg_match('/\d|\+|\b(?:road|rd|avenue|nagar|colony|sector|college|hospital|airport)\b/iu',$parts[$i])){$to=$parts[$i];break;}
    $trip='one_way';
   }elseif(preg_match('/\b([\p{L}][\p{L} .\-]{1,40})\s+(?:to|se|से)\s+([\p{L}][\p{L} .\-]{1,40})\b/iu',$routeSource,$route)){$from=trim(preg_replace('/^(?:(?:req(?:uired)?|requirement|need|booking\s+required)\s+|(?:(?:toyota\s+)?(?:innova\s+)?hycross|(?:toyota\s+)?(?:innova\s+)?crysta|(?:force\s+)?urbania|(?:kia\s+)?(?:carens|carance)|sedan|sadan|suv|car|taxi|ertiga|artiga|innova|dzire|swift|etios|traveller)\s+)+/iu','',$route[1]));$to=trim(preg_replace('/\s+(?:(?:small|mini)\s+(?:car|cab)|drop|one\s*way|round\s*trip|morning|evening|urgent|time|sedan|sadan|suv|hatchback|ertiga|innova|hycross|crysta|urbania|kia|carens|carance|dzire|swift|etios|tempo|traveller|bus|cab|car|taxi|today|tomorrow|aaj|kal)\b.*$/iu','',$route[2]));$trip='one_way';}elseif(preg_match('/\b([\p{L}][\p{L} .\-]{1,40})\s+local\b/iu',$routeSource,$local)){$from=trim(preg_replace('/^(?:(?:req(?:uired)?|requirement|need|booking\s+required)\s+|(?:(?:toyota\s+)?(?:innova\s+)?hycross|(?:toyota\s+)?(?:innova\s+)?crysta|(?:force\s+)?urbania|(?:kia\s+)?(?:carens|carance)|sedan|sadan|suv|car|taxi)\s+)+/iu','',$local[1]));$to=$from;$trip='local';}else return null;
+
+   // Remove non-location booking words from extracted cities.
+   $from=trim((string)preg_replace('/^(?:(?:urgent|urjent|arjent|anjent|abhi|now|ready|redi)\s+)+/iu','',$from));
+   $to=trim((string)preg_replace('/\s+(?:up\s*down|up\s*(?:and|&)\s*down|round\s*trip|call\s*me|callme|please\s*call|plz\s*call)\b.*$/iu','',$to));
+   $from=trim($from," \t\n\r\0\x0B,.-");
+   $to=trim($to," \t\n\r\0\x0B,.-");
+   if($from===''||$to==='')return null;
+
+  // Correct explicit vehicle + route + round-trip requirements.
+  if(preg_match('/\b(?:requirement|required|need|req)\s+(?:maruti\s+)?(?:ertiga|artiga|innova|crysta|sedan|suv|dzire|swift)\s+([\p{L}][\p{L}\p{M} .-]{1,60}?)\s+(?:to|se|से)\s+([\p{L}][\p{L}\p{M} .-]{1,60}?)(?=\s+(?:round\s*trip|one\s*way|urgent|drop|pickup|pick\s*up|time|call|please)\b|$)/iu',$s,$explicitRoute)){
+      $from=trim($explicitRoute[1]);
+      $to=trim($explicitRoute[2]);
+  }
   // In compact messages such as "Ertiga.3.30.pm Agra to Aligarh",
   // the generic route matcher may retain the AM/PM token before the city.
   $from=trim((string)preg_replace('/^(?:am|pm)\s+/iu','',$from));
@@ -104,7 +125,22 @@ final class LiveBookingMessageParser {
   if($date===null||$date->lt($base->copy()->startOfMinute()))return null;
   $hour=(int)$date->format('H');$minute=(int)$date->format('i');
   preg_match('/(?:\+?91[\s-]?)?[6-9]\d{9}\b/',$s,$phone); if(!isset($phone[0]))return null;
-  $trip=preg_match('/round\s*trip|return|आना\s+जाना/iu',$s)?'round_trip':($trip??'one_way'); $returnAt=null; if($trip==='round_trip'&&!preg_match('/same[ \t-]*day|उसी[ \t]+दिन/iu',$s)){if(preg_match_all('/\b(\d{1,2})[\/\-.=](\d{1,2})(?:[\/\-.=](\d{2,4}))?\b/',$s,$dates,PREG_SET_ORDER)<2)return null;$rd=$dates[1];$ry=isset($rd[3])?(int)$rd[3]:(int)$base->format('Y');if($ry<100)$ry+=2000;if(!checkdate((int)$rd[2],(int)$rd[1],$ry))return null;try{$returnAt=Carbon::createFromDate($ry,(int)$rd[2],(int)$rd[1],$base->timezone)->setTime($hour,$minute);}catch(\Throwable){return null;}if(!$returnAt->gt($date))return null;}
+   $trip=preg_match('/round\\s*trip|up\\s*down|up\\s*(?:and|&)\\s*down|return|आना\\s+जाना/iu',$s)?'round_trip':($trip??'one_way');
+$returnAt=null;
+if($trip==='round_trip'&&!preg_match('/same[ \t-]*day|उसी[ \t]+दिन/iu',$s)){
+    preg_match_all('/(?<!\d)(\d{1,2})[\/\-.=](\d{1,2})(?:[\/\-.=](\d{2,4}))?(?!\d)/u',$s,$dates,PREG_SET_ORDER);
+    if(count($dates)>=2){
+        $rd=$dates[1];
+        $ry=isset($rd[3])?(int)$rd[3]:(int)$base->format('Y');
+        if($ry<100)$ry+=2000;
+        if(!checkdate((int)$rd[2],(int)$rd[1],$ry))return null;
+        try{
+            $returnAt=Carbon::createFromDate($ry,(int)$rd[2],(int)$rd[1],$base->timezone)->setTime($hour,$minute);
+        }catch(\Throwable){return null;}
+        if(!$returnAt->gt($date))return null;
+    }
+}
+
    $amount=null;
    if(preg_match('/\b(?:amount|fare|price|rate|rent|kiraya)\b\s*[:=₹rs. ]*([\d,]+(?:\.\d{1,2})?)/iu',$s,$money))$amount=(float)str_replace(',','',$money[1]);
    $extraKm=null;

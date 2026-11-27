@@ -356,6 +356,8 @@ class ViewOrder extends ViewRecord
     protected function getHeaderActions(): array
     {
         return [
+            \App\Filament\Actions\PostToTaxiSathi::page(),
+
             Actions\EditAction::make()
                 ->label('Edit Booking'),
 

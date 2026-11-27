@@ -9,9 +9,9 @@ use Illuminate\Validation\ValidationException;
 /** Adapts the existing MapsService; keys and provider calls stay on the server. */
 class PartnerMarketplacePlaces
 {
-    public static function suggestions(string $keyword): array
+    public static function suggestions(string $keyword, bool $citiesOnly = true): array
     {
-        $result = MapsService::placeAutocomplete($keyword);
+        $result = MapsService::placeAutocomplete($keyword, $citiesOnly);
         abort_unless($result['status'] ?? false, 503, 'Google location search is unavailable. Please retry.');
         return self::normalizeSuggestions($result['data'] ?? []);
     }

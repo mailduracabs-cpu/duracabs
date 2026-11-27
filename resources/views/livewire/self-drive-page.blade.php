@@ -911,6 +911,15 @@
                     </div>
 
                     <form wire:submit.prevent="verifySubmitOtpSelfDrive" class="mt-6">
+                        <!-- self-drive-otp-errors -->
+                        @if ($errors->any())
+                            <div role="alert" class="mb-4 rounded-xl bg-red-50 p-3 text-sm text-red-700">
+                                @foreach ($errors->all() as $message)
+                                    <p>{{ $message }}</p>
+                                @endforeach
+                            </div>
+                        @endif
+
                         <input
                             type="text"
                             wire:model="verifyOtp"

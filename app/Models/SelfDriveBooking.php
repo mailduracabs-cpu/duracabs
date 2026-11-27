@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Models\FleetManagement\TransporterProfile;
 use App\Services\FinalBillingService;
+use App\Services\SelfDriveAvailabilityService;
 use App\Services\WhatsAppService;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
@@ -11,10 +12,16 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Validation\ValidationException;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class SelfDriveBooking extends Model
 {
+    public function staffCreation(): \Illuminate\Database\Eloquent\Relations\HasOne
+    {
+        return $this->hasOne(StaffBookingCreation::class, 'self_drive_booking_id');
+    }
+
     use HasFactory;
 
     public const STATUS_PENDING = 'pending';
@@ -276,6 +283,57 @@ public function hasVendorPayout(): bool
         ]);
     }
 
+    public function scopeBlockingRentalPeriod(Builder $query, Carbon $start, Carbon $end): Builder
+    {
+
+        // Two-hour preparation buffer between rentals.
+        $start = $start->copy()->subHours(2);
+        $end = $end->copy()->addHours(2);
+
+        return $query->whereNotIn('status', [self::STATUS_CANCELLED, self::STATUS_REJECTED, self::STATUS_FAILED])
+            ->where('start_datetime', '<', $end)
+            ->where(function (Builder $query) use ($start) {
+                $query->where(function (Builder $query) use ($start) {
+                    $query->whereNotNull('trip_end_datetime')
+                        ->whereNotNull('final_bill_generated_at')
+                        ->where('trip_end_datetime', '>', $start);
+                })->orWhere(function (Builder $query) use ($start) {
+                    $query->where(function (Builder $query) {
+                        $query->whereNull('trip_end_datetime')
+                            ->orWhereNull('final_bill_generated_at');
+                    })->where('end_datetime', '>', $start);
+                });
+            });
+    }
+
+    public function save(array $options = [])
+    {
+        $dateChanged = $this->isDirty(['vehicle_id', 'start_datetime', 'end_datetime']);
+        $released = [self::STATUS_CANCELLED, self::STATUS_REJECTED, self::STATUS_FAILED];
+        $restoring = $this->isDirty('status') && in_array($this->getOriginal('status'), $released, true);
+        if (!$this->vehicle_id || in_array($this->status, $released, true) || ($this->exists && !$dateChanged && !$restoring)) {
+            return parent::save($options);
+        }
+
+        return $this->getConnection()->transaction(function () use ($options) {
+            $start = $this->start_datetime;
+            $end = $this->end_datetime;
+            if (!$start || !$end || $end->lte($start)) {
+                throw ValidationException::withMessages(['data.end_date' => 'Return date and time must be after pickup.']);
+            }
+
+            // The vehicle lock serializes slot changes with customer checkout and staff booking.
+            Vehicle::query()->lockForUpdate()->findOrFail($this->vehicle_id);
+            if (!app(SelfDriveAvailabilityService::class)->isAvailable(
+                (int) $this->vehicle_id, $start, $end, $this->getKey(), lockConflicts: true,
+            )) {
+                throw ValidationException::withMessages(['data.vehicle_id' => 'This vehicle is already booked for the selected period.']);
+            }
+
+            return parent::save($options);
+        }, 3);
+    }
+
     public function scopeOverlapping(
         Builder $query,
         Carbon|string $start,
@@ -305,6 +363,47 @@ public function hasVendorPayout(): bool
         return ! $this->isTerminal()
             && ($this->status === self::STATUS_RUNNING
                 || $this->booking_status === self::STATUS_RUNNING);
+    }
+
+    public function canShareCustomerLiveLocation(): bool
+    {
+        return $this->customerLiveLocationState() === 'ready';
+    }
+
+    public function customerLiveLocationState(): string
+    {
+        if (($this->booking_type ?? 'car') !== 'car'
+            || blank($this->booking_no)
+            || $this->vendor_confirmation_status === 'rejected'
+            || $this->isTerminal() || $this->isReturnPending()
+            || $this->trip_end_datetime !== null || $this->return_otp_verified_at !== null
+            || in_array($this->booking_status, [
+                'vendor_rejected', 'pending_payment', 'payment_pending',
+                'end_otp_generated', 'inspection_pending',
+                'final_bill_pending', 'final_bill_generated',
+            ], true)) {
+            return 'unavailable';
+        }
+
+        $stage = $this->booking_status ?: $this->status;
+        if ($this->vendor_confirmation_status !== 'confirmed') {
+            return $stage === 'pending_vendor_confirmation'
+                && in_array($this->payment_status, ['partial', 'paid'], true)
+                ? 'waiting_for_vendor'
+                : 'unavailable';
+        }
+
+        if ($this->isRunning()) {
+            return 'ready';
+        }
+
+        return match ($stage) {
+            self::STATUS_CONFIRMED, self::STATUS_PICKUP_PENDING, 'documents_rejected',
+            'documents_required', 'documents_under_verification',
+            'pickup_otp_generated', 'pickup_inspection_required', 'pickup_photos_required',
+            'pickup_verification_pending' => 'ready',
+            default => 'unavailable',
+        };
     }
 
     public function isReturnPending(): bool
@@ -372,6 +471,10 @@ public function hasVendorPayout(): bool
 
     protected static function booted(): void
     {
+        static::deleting(function (self $booking): void {
+            \App\Services\SelfDriveDeletionApproval::assertApproved((int) $booking->id);
+        });
+
         static::creating(function (self $booking): void {
             /*
              * booking_no column is NOT NULL in the database.
@@ -476,22 +579,33 @@ public function hasVendorPayout(): bool
         });
 
         static::updated(function (self $booking): void {
-            if (! $booking->wasChanged('status')) {
-                return;
-            }
-
-            try {
-                $booking->sendStatusWhatsApp();
-            } catch (\Throwable $e) {
-                Log::error('Self Drive status WhatsApp failed.', [
-                    'booking_id' => $booking->id,
-                    'booking_no' => $booking->booking_no,
-                    'status' => $booking->status,
-                    'error' => $e->getMessage(),
-                ]);
-            }
+            if (! $booking->wasChanged('status')) return;
+            $id = $booking->getKey();
+            $status = (string) $booking->status;
+            // Never tell the customer a completion succeeded before its transaction commits.
+            \Illuminate\Support\Facades\DB::afterCommit(function () use ($id, $status): void {
+                $current = self::find($id);
+                if (!$current || (string) $current->status !== $status) return;
+                try {
+                    $current->sendStatusWhatsApp();
+                } catch (\Throwable $e) {
+                    Log::error('Self Drive status WhatsApp failed.', [
+                        'booking_id' => $id, 'status' => $status, 'error' => $e->getMessage(),
+                    ]);
+                }
+                if ($status === self::STATUS_COMPLETED) {
+                    try {
+                        app(\App\Services\StaffBookingWhatsApp::class)->sendCompletionNotices($current);
+                    } catch (\Throwable $e) {
+                        Log::error('Self Drive final bill/review WhatsApp failed.', [
+                            'booking_id' => $id, 'error' => $e->getMessage(),
+                        ]);
+                    }
+                }
+            });
         });
     }
+
 
     public function sendStatusWhatsApp(): void
     {
@@ -988,6 +1102,7 @@ public function hasVendorPayout(): bool
         if (
             $this->payment_type === 'advance'
             && ! $this->exists
+            && $this->booking_status !== 'pending_payment'
         ) {
             $paid = min(500, $payable);
             $this->advance_amount = $paid;
@@ -996,6 +1111,7 @@ public function hasVendorPayout(): bool
         if (
             $this->payment_type === 'full'
             && ! $this->exists
+            && $this->booking_status !== 'pending_payment'
         ) {
             $paid = $payable;
             $this->advance_amount = 0;

@@ -68,7 +68,7 @@ class PartnerLogin extends Component
          * - expiry
          * - resend protection
          */
-        $result = $otpService->sendLoginOtp($this->mobile);
+        $result = $otpService->sendPurposeOtp($this->mobile, "partner_web_login", ["user_id" => $user->id]);
 
         if (! ($result['status'] ?? false)) {
             $this->addError(
@@ -84,6 +84,7 @@ class PartnerLogin extends Component
          */
         session([
             'partner_login_mobile' => $this->mobile,
+            "partner_verification_id" => $result["verification_id"],
         ]);
 
         $this->otp = '';
@@ -156,12 +157,14 @@ class PartnerLogin extends Component
          * - expiry
          * - max attempts
          */
-        $result = $otpService->verifyLoginOtp(
+        $result = $otpService->verifyPurposeOtp(
             (string) $this->mobile,
-            (string) $this->otp
+            "partner_web_login",
+            (string) $this->otp,
+            (string) session("partner_verification_id")
         );
 
-        if (! ($result['status'] ?? false)) {
+        if (! ($result["status"] ?? false) || !session("partner_verification_id") || (int) ($result["data"]["payload"]["user_id"] ?? 0) !== (int) $user->id) {
             $this->addError(
                 'otp',
                 $result['message'] ?? 'Invalid OTP.'

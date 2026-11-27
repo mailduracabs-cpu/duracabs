@@ -11,11 +11,17 @@ use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
 use Laravel\Sanctum\HasApiTokens;
 use Spatie\Permission\Traits\HasRoles;
 
 class User extends Authenticatable implements FilamentUser
 {
+    public function staffAccountCreation(): \Illuminate\Database\Eloquent\Relations\HasOne
+    {
+        return $this->hasOne(StaffAccountCreation::class, 'user_id');
+    }
+
     use HasApiTokens;
     use HasFactory;
     use Notifiable;
@@ -147,6 +153,24 @@ class User extends Authenticatable implements FilamentUser
         static::creating(fn (self $user) => RegistrationOrigin::stamp($user));
         static::updating(fn (self $user) => RegistrationOrigin::preserveCompletedSource($user));
         static::created(fn (self $user) => RegistrationOrigin::deferUser($user));
+        static::updated(function (self $user): void {
+            // KYC approved by any path (DigiLocker, admin, manual): unlock upcoming confirmed bookings.
+            if ($user->wasChanged('kyc_status') && $user->kyc_status === self::KYC_VENDOR_APPROVED) {
+                \App\Models\SelfDriveBooking::query()->where('customer_id', $user->id)
+                    ->where('booking_type', 'car')->where('vendor_confirmation_status', 'confirmed')
+                    ->whereIn('status', [\App\Models\SelfDriveBooking::STATUS_CONFIRMED, \App\Models\SelfDriveBooking::STATUS_PICKUP_PENDING])
+                    ->whereNull('trip_start_datetime')->where('document_status', '!=', 'approved')
+                    ->update(['document_status' => 'approved', 'documents_verified_at' => now()]);
+            }
+        });
+        static::deleted(function (self $user): void {
+            $deleteFiles = fn () => Storage::disk('local')->deleteDirectory('private/customer-kyc/'.(int) $user->id);
+            if (DB::transactionLevel() > 0) {
+                DB::afterCommit($deleteFiles);
+            } else {
+                $deleteFiles();
+            }
+        });
     }
 
     public function getRegistrationSourceLabelAttribute(): string
@@ -206,8 +230,7 @@ class User extends Authenticatable implements FilamentUser
      */
     public function hasAadhaarDocuments(): bool
     {
-        return filled($this->aadhar_number)
-            && filled($this->aadhar_front)
+        return filled($this->aadhar_front)
             && filled($this->aadhar_back);
     }
 
@@ -216,8 +239,7 @@ class User extends Authenticatable implements FilamentUser
      */
     public function hasDrivingLicenceDocuments(): bool
     {
-        return filled($this->driving_licence_number)
-            && filled($this->driving_licence_front)
+        return filled($this->driving_licence_front)
             && filled($this->driving_licence_back);
     }
 
@@ -226,8 +248,8 @@ class User extends Authenticatable implements FilamentUser
      */
     public function hasCompleteKyc(): bool
     {
-        return $this->hasAadhaarDocuments()
-            && $this->hasDrivingLicenceDocuments();
+        return ($this->isKycApproved() && config('customer_kyc.enabled'))
+            || ($this->hasAadhaarDocuments() && $this->hasDrivingLicenceDocuments());
     }
 
     /**
@@ -291,6 +313,8 @@ class User extends Authenticatable implements FilamentUser
         if (blank($this->mobile)) {
             return 'mobile';
         }
+
+        if (config('customer_kyc.enabled') && $this->isKycApproved()) return null;
 
         if (! $this->hasAadhaarDocuments()) {
             return 'aadhaar';

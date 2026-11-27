@@ -262,10 +262,9 @@ class InvoiceController extends Controller
                 $customer->name
                 ?? ''
             ),
-            'id_number' => (string) (
-                $customer->aadhar_number
-                ?? ''
-            ),
+            'id_number' => ($record->customer_pickup_required ?? false)
+                ? (filled($customer->aadhar_number ?? null) ? 'XXXX-XXXX-' . substr((string) $customer->aadhar_number, -4) : '')
+                : (string) ($customer->aadhar_number ?? ''),
             'address' => (string) (
                 $customer->office_address
                 ?? ''
@@ -287,10 +286,8 @@ class InvoiceController extends Controller
                 ?? ''
             ),
 
-            'car_number' => (string) (
-                $vehicle->vehicle_number
-                ?? ''
-            ),
+            'car_number' => ($record->customer_pickup_required ?? false) && empty($record->trip_start_datetime)
+                ? '' : (string) ($vehicle->vehicle_number ?? ''),
             'car_name' => $vehicleName,
             'car_color' => $carColor,
 
@@ -783,9 +780,8 @@ class InvoiceController extends Controller
                     . ' '
                     . ($vehicle->model_name ?? '')
                 ),
-                'vehicle_number' =>
-                    $vehicle->vehicle_number
-                    ?? '',
+                'vehicle_number' => ($booking->customer_pickup_required ?? false) && empty($booking->trip_start_datetime)
+                    ? '' : ($vehicle->vehicle_number ?? ''),
                 'driver_name' => '',
                 'driver_mobile' => '',
                 'vendor_name' =>

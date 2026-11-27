@@ -314,3 +314,24 @@ Route::middleware('auth:admin')->group(function () {
 
 Route::get('/sitemap.xml', [SiteMapController::class, 'index'])
     ->name('sitemap');
+Route::middleware('auth:admin')->group(function (): void {
+    Route::get('/admin/self-drive-handover/{booking}/{type}', [\App\Http\Controllers\Api\V1\SelfDriveController::class, 'adminHandoverFile'])
+        ->whereNumber('booking')->name('admin.self-drive.handover-file');
+    Route::get('/admin/self-drive-audit/{booking}', [\App\Http\Controllers\SelfDriveBookingAuditController::class, 'show'])
+        ->whereNumber('booking')->name('admin.self-drive.communication');
+    Route::get('/admin/self-drive-audit/{booking}/calls/{call}', [\App\Http\Controllers\SelfDriveBookingAuditController::class, 'recording'])
+        ->whereNumber(['booking', 'call'])->name('admin.self-drive.recording');
+});
+
+Route::get('/customer-kyc/return', function () {
+    return response('Verification step finished. Close this tab, return to the DuraCabs app and tap Check verification.')
+        ->header('Content-Type', 'text/plain; charset=UTF-8')
+        ->header('Cache-Control', 'private, no-store')
+        ->header('Referrer-Policy', 'no-referrer');
+})->name('customer-kyc.return');
+
+Route::get('/admin/customer-kyc/{user}/{slot}', [\App\Http\Controllers\Api\V1\CustomerKycController::class, 'adminFile'])
+    ->middleware('auth:admin')->whereNumber('user')->name('admin.customer-kyc.file');
+
+Route::post('/admin/customer-kyc/{user}/{slot}/photo', [\App\Http\Controllers\Api\V1\CustomerKycController::class, 'adminUpdatePhoto'])
+    ->middleware('auth:admin')->whereNumber('user')->name('admin.customer-kyc.photo.update');

@@ -30,10 +30,39 @@ class PartnerKycController extends PartnerController
         return hash('sha256', json_encode([$document->id, $document->document_image,
             $document->document_number, $document->status, $document->updated_at]));
     }
+    /**
+     * Aadhaar verified through DigiLocker (partner_aadhaar_identities) counts as a verified
+     * Aadhaar KYC document, so the partner does not need to upload an Aadhaar photo.
+     * Only LIVE DigiLocker results count in production; test results count elsewhere.
+     */
+    private function digilockerAadhaar(int $profile): ?\App\Models\PartnerAadhaarIdentity
+    {
+        if (!Schema::hasTable('partner_aadhaar_identities')) return null;
+        $query = \App\Models\PartnerAadhaarIdentity::query()->where('profile_id', $profile);
+        if (app()->environment('production')) $query->where('environment', 'live');
+        return $query->orderByRaw("CASE WHEN environment = 'live' THEN 0 ELSE 1 END")->orderByDesc('verified_at')->first();
+    }
+    private function maskedLastFour(mixed $identity): ?string
+    {
+        if (!is_array($identity)) return null;
+        foreach (['aadhaar_last4', 'aadhaar_last_four', 'last_four', 'last4', 'masked_aadhaar', 'masked_number', 'uid', 'aadhaar_number'] as $key) {
+            $value = data_get($identity, $key);
+            if (is_scalar($value) && preg_match('/(\d{4})\D*$/', (string) $value, $m)) return '••••' . $m[1];
+        }
+        return null;
+    }
     private function summary(TransporterProfile $profile): array
     {
         $items = [];
+        $digilocker = $this->digilockerAadhaar((int) $profile->id);
         foreach (['aadhaar' => 'Aadhaar', 'pan' => 'PAN'] as $type => $label) {
+            if ($type === 'aadhaar' && $digilocker) {
+                $items[] = ['type' => 'aadhaar', 'label' => $label, 'uploaded' => true, 'status' => 'verified',
+                    'remarks' => 'Verified through DigiLocker', 'source' => 'digilocker',
+                    'number' => $this->maskedLastFour($digilocker->identity), 'mime_type' => null,
+                    'updated_at' => $digilocker->verified_at?->toDateTimeString()];
+                continue;
+            }
             $doc = $this->document($profile->id, $type);
             $path = (string) ($doc->document_image ?? '');
             $items[] = ['type' => $type, 'label' => $label, 'uploaded' => $path !== '',
@@ -41,7 +70,7 @@ class PartnerKycController extends PartnerController
                 'number' => !empty($doc->document_number) ? '••••' . substr($doc->document_number, -4) : null,
                 'mime_type' => $path !== '' && $this->privatePath($profile->id, $path) && Storage::disk('local')->exists($path)
                     ? Storage::disk('local')->mimeType($path) : null,
-                'updated_at' => $doc->updated_at ?? null];
+                'updated_at' => $doc->updated_at ?? null, 'source' => 'upload'];
         }
         $states = array_column($items, 'status');
         $status = count(array_filter($states, fn ($v) => $v === 'verified')) === 2 ? 'verified'
@@ -59,6 +88,8 @@ class PartnerKycController extends PartnerController
         $profile = $this->authenticatedProfile($request);
         $this->ready();
         abort_unless(in_array($type, ['aadhaar', 'pan'], true), 404);
+        abort_if($type === 'aadhaar' && $this->digilockerAadhaar((int) $profile->id), 409,
+            'Aadhaar is already verified through DigiLocker. No upload is needed.');
         $request->merge(['number' => strtoupper(preg_replace('/\s+/', '', (string) $request->input('number')))]);
         $input = $request->validate([
             'number' => ['required', $type === 'aadhaar' ? 'regex:/^[2-9][0-9]{11}$/' : 'regex:/^[A-Z]{5}[0-9]{4}[A-Z]$/'],
@@ -72,8 +103,11 @@ class PartnerKycController extends PartnerController
             $size = @getimagesize($file->getRealPath());
             abort_unless($size && $size[0] * $size[1] <= 24000000, 422, 'Use a valid image up to 24 megapixels.');
         }
-        $path = 'partner-kyc/' . $profile->id . '/' . $type . '/' . Str::uuid() . '.' . $extension;
-        abort_unless(Storage::disk('local')->put($path, file_get_contents($file->getRealPath())), 500, 'The document could not be stored.');
+        $media = app(\App\Services\Media\MediaService::class)->uploadApplicationFile(
+            $file, \App\Enums\MediaType::Document, $profile, $type.'_image', 'partner-kyc-'.$type, [
+                'directory' => 'partner-kyc/'.$profile->id.'/'.$type,
+            ]);
+        $path = $media->storedPath();
         try {
             DB::transaction(function () use ($profile, $type, $input, $path): void {
                 $locked = TransporterProfile::query()->whereKey($profile->id)->lockForUpdate()->firstOrFail();
@@ -87,7 +121,7 @@ class PartnerKycController extends PartnerController
                 $locked->forceFill([$type . '_number' => $input['number'], $type . '_image' => $path])->save();
             });
         } catch (\Throwable $e) {
-            Storage::disk('local')->delete($path);
+            app(\App\Services\Media\MediaService::class)->deleteApplicationFile('local', $path);
             throw $e;
         }
         // Old files are retained privately; no shared file or booking record is deleted.

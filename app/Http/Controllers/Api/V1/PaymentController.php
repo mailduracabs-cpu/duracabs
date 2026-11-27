@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Services\RazorpayService;
+use App\Services\StaffBookingPayments;
 use App\Services\BookingPaymentCheckoutService;
 use App\Services\BookingPaymentRules;
 use App\Services\WalletService;
@@ -73,6 +74,10 @@ class PaymentController extends BaseApiController
 
         if (! $this->canAccessBooking($request, $booking)) {
             return $this->error('You are not allowed to access this booking', 403);
+        }
+
+        if (StaffBookingPayments::manages((int) $booking->id, $booking->_source)) {
+            return $this->error('Use the Razorpay payment link from Dura Cabs to pay this booking.', 409);
         }
 
         if ($this->isClosedBooking($booking)) {
@@ -242,6 +247,10 @@ class PaymentController extends BaseApiController
             return $this->error('You are not allowed to access this booking', 403);
         }
 
+        if (StaffBookingPayments::manages((int) $booking->id, $booking->_source)) {
+            return $this->error('Use the Razorpay payment link from Dura Cabs to pay this booking.', 409);
+        }
+
         $storedOrderId = $this->storedPaymentValue($booking, 'razorpay_order_id');
 
         if (! $storedOrderId || ! hash_equals((string) $storedOrderId, (string) $request->razorpay_order_id)) {
@@ -388,6 +397,10 @@ class PaymentController extends BaseApiController
 
         if (! $this->canAccessBooking($request, $booking)) {
             return $this->error('You are not allowed to access this booking', 403);
+        }
+
+        if (StaffBookingPayments::manages((int) $booking->id, $booking->_source)) {
+            return $this->error('Use the Razorpay payment link from Dura Cabs to pay this booking.', 409);
         }
 
         $remaining = $this->bookingRemainingAmount($booking);
@@ -572,6 +585,10 @@ class PaymentController extends BaseApiController
             return $this->error('You are not allowed to refund this booking', 403);
         }
 
+        if (StaffBookingPayments::manages((int) $booking->id, $booking->_source)) {
+            return $this->error('Use the staff app to refund this booking.', 409);
+        }
+
         $paidAmount = $this->bookingPaidAmount($booking);
         $alreadyRefunded = round((float) ($booking->refund_amount ?? 0), 2);
         $availableRefund = max(0, round($paidAmount - $alreadyRefunded, 2));
@@ -703,6 +720,21 @@ class PaymentController extends BaseApiController
         $paymentEntity = (array) $request->input('payload.payment.entity', []);
         $orderEntity = (array) $request->input('payload.order.entity', []);
         $refundEntity = (array) $request->input('payload.refund.entity', []);
+        if (Schema::hasTable('staff_booking_payment_links')) {
+            try {
+                $handled = app(StaffBookingPayments::class)->handleWebhook(
+                    $event, (array) $request->input('payload.payment_link.entity', []),
+                    $paymentEntity + ['order_id' => $orderEntity['id'] ?? null], $refundEntity
+                );
+                if ($handled) {
+                    return response()->json(['status' => true]);
+                }
+            } catch (Throwable $exception) {
+                report($exception);
+                return response()->json(['status' => false, 'message' => 'Staff payment reconciliation requires retry.'], 503);
+            }
+        }
+
 
         $razorpayOrderId = $paymentEntity['order_id']
             ?? $orderEntity['id']
@@ -939,7 +971,7 @@ class PaymentController extends BaseApiController
             return $this->error('Unauthenticated', 401);
         }
 
-        $isAdmin = $user && method_exists($user, 'hasAnyRole')
+        $isAdmin = $user && !\App\Services\CustomerAppAccess::restricted($user->currentAccessToken()) && method_exists($user, 'hasAnyRole')
             ? $user->hasAnyRole(['super_admin', 'admin'])
             : false;
 
@@ -1305,7 +1337,7 @@ class PaymentController extends BaseApiController
             return false;
         }
 
-        if (method_exists($user, 'hasAnyRole') && $user->hasAnyRole(['super_admin', 'admin'])) {
+        if (!\App\Services\CustomerAppAccess::restricted($user->currentAccessToken()) && method_exists($user, 'hasAnyRole') && $user->hasAnyRole(['super_admin', 'admin'])) {
             return true;
         }
 
@@ -1322,7 +1354,7 @@ class PaymentController extends BaseApiController
             return false;
         }
 
-        if (method_exists($user, 'hasAnyRole') && $user->hasAnyRole(['super_admin', 'admin'])) {
+        if (!\App\Services\CustomerAppAccess::restricted($user->currentAccessToken()) && method_exists($user, 'hasAnyRole') && $user->hasAnyRole(['super_admin', 'admin'])) {
             return true;
         }
 

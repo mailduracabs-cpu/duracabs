@@ -274,6 +274,10 @@ class OtpService
             $this->clearLoginOtp($mobile, $user);
             return ['status' => false, 'message' => 'This account is inactive. Please contact support.'];
         }
+        if (!CustomerAppAccess::eligible($user)) {
+            return ["status" => false, "message" => "This account is not eligible for customer login."];
+        }
+
         $dbOtp = Schema::hasColumn('users', 'otp') && $user->otp_expire_at?->isFuture()
             ? $user->otp : null;
 
@@ -347,9 +351,11 @@ class OtpService
             ])
         )->save();
 
-        Auth::login($user, true);
-
-        $token = $user->createToken('dura_app_token')->plainTextToken;
+        // API OTP verification must not create an Admin-capable web session.
+        $scoped = CustomerAppAccess::needsScope($user);
+        $token = $scoped
+            ? $user->createToken(CustomerAppAccess::TOKEN, [CustomerAppAccess::ABILITY])->plainTextToken
+            : $user->createToken('dura_app_token')->plainTextToken;
 
         RegistrationOrigin::completeUser($user, 'customer');
 
@@ -357,7 +363,7 @@ class OtpService
             'status' => true,
             'message' => 'Login successful.',
             'token' => $token,
-            'user' => $user->fresh(),
+            'user' => $scoped ? CustomerAppAccess::view($user->fresh()) : $user->fresh(),
         ];
     }
 
@@ -490,7 +496,11 @@ class OtpService
         }
 
         Cache::forget($key);
-        $user = $this->authenticate($mobile, true, false);
+        try {
+            $user = $this->authenticate($mobile, true, false);
+        } catch (\DomainException $exception) {
+            return $this->fareFailure($exception->getMessage());
+        }
 
         return [
             'success' => true,
@@ -527,9 +537,18 @@ class OtpService
             $user = $this->createCustomer($mobileNumber);
         }
 
+        if (
+            !$user->canUseCustomerLogin() ||
+            $user->roles()->where('name', '!=', User::ROLE_CUSTOMER)->exists() ||
+            $user->permissions()->exists() ||
+            $user->staffAccountCreation()->exists() ||
+            \App\Models\FleetManagement\TransporterProfile::where('user_id', $user->id)->exists()
+        ) {
+            throw new \DomainException('This account is not eligible for customer login.');
+        }
+
         $user->forceFill($this->onlyUserColumns([
             'login_type' => 'otp',
-            'is_active' => true,
             'mobile_verified_at' => now(),
         ]));
         $user->save();
@@ -870,6 +889,10 @@ class OtpService
             throw new \RuntimeException('Inactive login account.');
         }
 
+        if (!CustomerAppAccess::eligible($user)) {
+            throw new \RuntimeException("Account not eligible for customer login.");
+        }
+
         $user->forceFill($this->onlyUserColumns([
             'mobile' => $mobile,
             'otp' => $otp,
@@ -948,11 +971,14 @@ class OtpService
             'mobile_verified_at' => $verified ? now() : null,
         ]);
 
-        $user = new User();
-        $user->forceFill($data);
-        $user->save();
+        return \Illuminate\Support\Facades\DB::transaction(function () use ($data): User {
+            $user = new User();
+            $user->forceFill($data);
+            $user->save();
+            $user->assignRole(User::ROLE_CUSTOMER);
 
-        return $user;
+            return $user;
+        });
     }
 
     private function uniquePlaceholderEmail(string $mobile): string

@@ -19,10 +19,9 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use App\Models\Vehicle;
-use App\Models\SelfDriveBooking;
+use App\Services\SelfDriveAvailabilityService;
 use App\Models\User;
 use Carbon\Carbon;
-use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 
 
@@ -509,7 +508,7 @@ class RidesPage extends Component
                         ->lockForUpdate()
                         ->findOrFail($vehicleId);
 
-                    if ($this->selfDriveBookingOverlapQuery($vehicleId, $pickupAt, $dropAt)->exists()) {
+                    if (!app(SelfDriveAvailabilityService::class)->isAvailable($vehicleId, $pickupAt, $dropAt, lockConflicts: true)) {
                         throw new \RuntimeException('SELF_DRIVE_VEHICLE_ALREADY_BOOKED');
                     }
 
@@ -598,7 +597,7 @@ class RidesPage extends Component
                         'category_id' => $categoryId, 'unit_price' => $quote['grand_total'] / $quantity,
                         'total' => $quote['grand_total'], 'subtotal' => $quote['grand_total'],
                         'fare_type' => $fareType, 'quantity' => $quantity,
-                        'parking_policy' => 'pay_direct_as_actual']),
+                        'parking_policy' => $fareType === 'all_inclusive' ? 'included' : 'pay_direct_as_actual']),
                     'product' => ['id' => null, 'name' => $quote['name'],
                         'category_id' => $categoryId, 'category_name' => $quote['name'], 'ride_type' => 'round_trip'],
                     'created_at' => now()->toIso8601String(),
@@ -851,11 +850,9 @@ class RidesPage extends Component
         }
 
         if ($this->vehicle_id) {
-            $this->selectedVehicleBooked = $this->selfDriveBookingOverlapQuery(
-                (int) $this->vehicle_id,
-                $pickupAt,
-                $dropAt
-            )->exists();
+            $this->selectedVehicleBooked = !app(SelfDriveAvailabilityService::class)->isAvailable(
+                (int) $this->vehicle_id, $pickupAt, $dropAt,
+            );
 
             if ($this->selectedVehicleBooked) {
                 $this->selfDriveAvailabilityMessage = 'This car is already booked for the selected date and time.';
@@ -890,24 +887,6 @@ class RidesPage extends Component
         }
 
         return [$pickupAt, $dropAt];
-    }
-
-    private function selfDriveBookingOverlapQuery(int $vehicleId, Carbon $pickupAt, Carbon $dropAt): Builder
-    {
-        return SelfDriveBooking::query()
-           ->where('vehicle_id', $vehicleId)
-            ->whereIn('status', ['pending', 'confirmed', 'running'])
-            ->where('start_datetime', '<', $dropAt->toDateTimeString())
-            ->where('end_datetime', '>', $pickupAt->toDateTimeString());
-    }
-
-    private function applySelfDriveAvailabilityFilter(Builder $query, Carbon $pickupAt, Carbon $dropAt): void
-    {
-        $query->whereNotIn('id', SelfDriveBooking::query()
-            ->select('vehicle_id')
-            ->whereIn('status', ['pending', 'confirmed', 'running'])
-            ->where('start_datetime', '<', $dropAt->toDateTimeString())
-            ->where('end_datetime', '>', $pickupAt->toDateTimeString()));
     }
 
     private function calculateSelfDriveHours(): int
@@ -1959,13 +1938,11 @@ class RidesPage extends Component
             // Homepage/banner se specific vehicle select hui ho to sirf wahi show karein.
             if ($this->vehicle_id) {
                 $ridesQuery->whereKey($this->vehicle_id);
-            } elseif (! $this->selfDrivePeriodInvalid) {
-                try {
-                    [$pickupAt, $dropAt] = $this->validatedSelfDrivePeriod();
-                    $this->applySelfDriveAvailabilityFilter($ridesQuery, $pickupAt, $dropAt);
-                } catch (\Throwable $exception) {
-                    // The invalid period state is already exposed to the Blade view.
-                }
+            }
+
+            if (!$this->selfDrivePeriodInvalid) {
+                [$pickupAt, $dropAt] = $this->validatedSelfDrivePeriod();
+                $ridesQuery->availableForRentalPeriod($pickupAt, $dropAt);
             }
 
             // Use the selected plan's backend rate for filtering and sorting.

@@ -151,6 +151,7 @@ class UserResource extends Resource
                 ->collapsed(),
 
             Forms\Components\Section::make('Customer KYC')
+                ->visible(fn (): bool => ! config('customer_kyc.enabled'))
                 ->schema([
                     Forms\Components\TextInput::make('aadhar_number')
                         ->label('Aadhaar Number'),
@@ -160,23 +161,23 @@ class UserResource extends Resource
                     )
                         ->label('Driving Licence Number'),
 
-                    Forms\Components\FileUpload::make('aadhar_front')
+                    Forms\Components\FileUpload::make('aadhar_front')->disk('local')->directory(fn ($record) => 'self-drive/private-kyc/' . ($record?->id ?? 'new'))->visibility('private')
                         ->label('Aadhaar Front')
                         ->image(),
 
-                    Forms\Components\FileUpload::make('aadhar_back')
+                    Forms\Components\FileUpload::make('aadhar_back')->disk('local')->directory(fn ($record) => 'self-drive/private-kyc/' . ($record?->id ?? 'new'))->visibility('private')
                         ->label('Aadhaar Back')
                         ->image(),
 
                     Forms\Components\FileUpload::make(
                         'driving_licence_front'
-                    )
+                    )->disk('local')->directory(fn ($record) => 'self-drive/private-kyc/' . ($record?->id ?? 'new'))->visibility('private')
                         ->label('Licence Front')
                         ->image(),
 
                     Forms\Components\FileUpload::make(
                         'driving_licence_back'
-                    )
+                    )->disk('local')->directory(fn ($record) => 'self-drive/private-kyc/' . ($record?->id ?? 'new'))->visibility('private')
                         ->label('Licence Back')
                         ->image(),
 
@@ -204,6 +205,12 @@ class UserResource extends Resource
         return $table
             ->defaultSort('id', 'desc')
             ->columns([
+                Tables\Columns\TextColumn::make('staffAccountCreation.staff_name')
+                    ->label('Created by staff')
+                    ->description(fn ($record) => $record->staffAccountCreation ? 'Staff #'.$record->staffAccountCreation->staff_id : null)
+                    ->searchable()
+                    ->visible(fn () => auth()->user()?->isAdmin() === true),
+
                 Tables\Columns\TextColumn::make('id')
                     ->label('ID')
                     ->sortable(),
@@ -275,6 +282,12 @@ class UserResource extends Resource
                     ->sortable(),
             ])
             ->filters([
+                Tables\Filters\Filter::make('customer_kyc_pending')
+                    ->label('Customer KYC awaiting review')
+                    ->visible(fn (): bool => config('customer_kyc.enabled') && (bool) auth()->user()?->isAdmin())
+                    ->query(fn (\Illuminate\Database\Eloquent\Builder $query) =>
+                        $query->whereIn('users.id', \App\Models\CustomerKycProfile::query()->select('user_id')
+                            ->where('state', 'pending_review'))),
                 Tables\Filters\SelectFilter::make('roles')
                     ->label('Role')
                     ->relationship('roles', 'name')
@@ -311,6 +324,73 @@ class UserResource extends Resource
                     ->label('Active Status'),
             ])
             ->actions([
+                Tables\Actions\Action::make('view_customer_kyc')
+                    ->label('KYC Details')
+                    ->icon('heroicon-o-identification')
+                    ->visible(fn (): bool => \App\Filament\Support\CustomerAdminDetails::canView())
+                    ->modalHeading('Customer KYC')
+                    ->modalSubmitAction(false)
+                    ->stickyModalFooter()
+                    ->form([
+                        Forms\Components\Textarea::make('rejection_reason')
+                            ->label('Reason for rejection')
+                            ->helperText('Required when rejecting manual KYC. The customer sees this reason.')
+                            ->maxLength(255)
+                            ->visible(fn (User $record): bool => \App\Models\CustomerKycProfile::query()
+                                ->whereKey($record->id)->where('method', 'manual')
+                                ->where('state', 'pending_review')->exists()),
+                    ])
+                    ->extraModalFooterActions(function (Tables\Actions\Action $action, User $record): array {
+                        if (! \App\Filament\Support\CustomerAdminDetails::canView()
+                            || ! \App\Models\CustomerKycProfile::query()->whereKey($record->id)
+                                ->where('method', 'manual')->where('state', 'pending_review')->exists()) {
+                            return [];
+                        }
+
+                        $controller = \App\Http\Controllers\Api\V1\CustomerKycController::class;
+                        return [
+                            $action->makeModalSubmitAction('approveKyc', arguments: ['decision' => 'approve'])
+                                ->label('Approve KYC')->color('success')
+                                ->disabled(count($controller::manualPhotos($record)) !== count($controller::SLOTS)),
+                            $action->makeModalSubmitAction('rejectKyc', arguments: ['decision' => 'reject'])
+                                ->label('Reject KYC')->color('danger'),
+                        ];
+                    })
+                    ->modalContent(fn (User $record) => view('filament.users.kyc-details',
+                        \App\Filament\Support\CustomerAdminDetails::kyc($record)))
+                    ->action(function (Tables\Actions\Action $action, User $record, array $data, array $arguments): void {
+                        abort_unless(\App\Filament\Support\CustomerAdminDetails::canView(), 403);
+                        $decision = $arguments['decision'] ?? '';
+                        abort_unless(in_array($decision, ['approve', 'reject'], true), 422);
+                        $reason = trim((string) ($data['rejection_reason'] ?? ''));
+                        if ($decision === 'reject' && $reason === '') {
+                            throw \Illuminate\Validation\ValidationException::withMessages([
+                                'rejection_reason' => 'Enter a reason before rejecting KYC.',
+                            ]);
+                        }
+                        try {
+                            app(\App\Http\Controllers\Api\V1\CustomerKycController::class)
+                                ->adminReview(Auth::user(), $record, $decision, $reason);
+                        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $error) {
+                            if ($error->getStatusCode() !== 409) {
+                                throw $error;
+                            }
+                            Notification::make()->danger()->title('KYC review could not be saved')
+                                ->body($error->getMessage())->send();
+                            $action->halt();
+                        }
+                        Notification::make()->success()
+                            ->title($decision === 'approve' ? 'KYC approved' : 'KYC rejected')->send();
+                    }),
+
+                Tables\Actions\Action::make('view_customer_location')
+                    ->label('Live Location')
+                    ->icon('heroicon-o-map-pin')
+                    ->visible(fn (): bool => \App\Filament\Support\CustomerAdminDetails::canView())
+                    ->modalHeading('Customer Live Location')
+                    ->modalSubmitAction(false)
+                    ->modalContent(fn (User $record) => view('filament.users.live-location', ['customer' => $record])),
+
                 Tables\Actions\Action::make('all_bookings')
                     ->label('All Bookings')
                     ->icon('heroicon-o-calendar-days')

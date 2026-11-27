@@ -89,10 +89,13 @@ trait HandlesOtpCustomerAuthentication
                 }
 
                 if (
-                    $user->isAdmin()
-                    || $user->isModerator()
-                    || $user->isTransporter()
-                    || $user->isDriver()
+                    (! $user->isCustomer() || ! $user->isActiveAccount())
+                    && (
+                        $user->isAdmin()
+                        || $user->isModerator()
+                        || $user->isTransporter()
+                        || $user->isDriver()
+                    )
                 ) {
                     throw new \RuntimeException(
                         'This mobile number cannot be used for customer login.'

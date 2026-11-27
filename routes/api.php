@@ -145,6 +145,14 @@ Route::post('/whatsapp/webhook', [
 |--------------------------------------------------------------------------
 */
 
+Route::prefix('v1/customer-support-location')->middleware(['auth:sanctum', 'throttle:20,1'])
+        ->controller(\App\Http\Controllers\Api\V1\CustomerSupportLocationController::class)
+        ->group(function (): void {
+            Route::post('/', 'start');
+            Route::put('/{session}', 'update')->whereUuid('session');
+            Route::delete('/{session}', 'stop')->whereUuid('session');
+        });
+
 Route::get(
     '/self-drive/hero-vehicles',
     [SelfDriveController::class, 'heroVehicles']
@@ -628,7 +636,7 @@ Route::prefix('bike-rental')->group(function (): void {
         Route::post('/pickup-upload', [
             SelfDriveController::class,
             'pickupUpload',
-        ]);
+        ])->middleware('auth:sanctum');
 
         /*
         |----------------------------------------------------------------------
@@ -707,6 +715,34 @@ Route::prefix('bike-rental')->group(function (): void {
             SelfDriveController::class,
             'refundStatus',
         ])->where('bookingId', '[A-Za-z0-9\-]+');
+
+        /*
+        |----------------------------------------------------------------------
+        | Self Drive Customer / Vendor Chat and Recorded Calls
+        |----------------------------------------------------------------------
+        */
+
+        Route::middleware('auth:sanctum')->group(function (): void {
+            Route::get('/booking/{booking}/chat', [
+                \App\Http\Controllers\Api\V1\SelfDriveBookingChatController::class,
+                'index',
+            ])->whereNumber('booking');
+
+            Route::post('/booking/{booking}/chat', [
+                \App\Http\Controllers\Api\V1\SelfDriveBookingChatController::class,
+                'store',
+            ])->whereNumber('booking');
+
+            Route::post('/booking/{booking}/call', [
+                \App\Http\Controllers\Api\V1\SelfDriveBookingChatController::class,
+                'call',
+            ])->whereNumber('booking');
+
+            Route::get('/calls/incoming', [
+                \App\Http\Controllers\Api\V1\SelfDriveBookingChatController::class,
+                'incoming',
+            ]);
+        });
 
         /*
         |----------------------------------------------------------------------
@@ -1500,6 +1536,7 @@ require __DIR__ . '/customer_app_updates.php';
 
 // Register this webhook URL separately in Razorpay dashboard (same configured webhook secret).
 Route::post('/v1/partner/marketplace/payment-webhook', [\App\Http\Controllers\Api\V1\PartnerMarketplacePaymentController::class, 'webhook']);
+require __DIR__.'/staff_operations.php';
 require __DIR__.'/partner_aadhaar.php';
 
 // Marketplace posting policy; each endpoint owns its rate counter.
@@ -1507,3 +1544,13 @@ require __DIR__.'/partner_post_policy.php';
 
 require __DIR__.'/partner_market_saved_filters.php';
 require __DIR__.'/partner_live_outcomes.php';
+
+Route::prefix('v1/customer-kyc')
+    ->middleware('auth:sanctum')
+    ->controller(\App\Http\Controllers\Api\V1\CustomerKycController::class)
+    ->group(function (): void {
+        Route::get('/', 'status')->middleware('throttle:30,1,customer-kyc-status:');
+        Route::post('/start', 'start')->middleware('throttle:5,60,customer-kyc-start:');
+        Route::post('/sync', 'sync')->middleware('throttle:15,1,customer-kyc-sync:');
+        Route::post('/manual', 'manual')->middleware(\App\Http\Middleware\CustomerKycManualThrottle::class);
+    });

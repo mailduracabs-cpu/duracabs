@@ -162,7 +162,7 @@
                                     <option value="">Select an option</option>
                                     <option value="host">Host Self Drive</option>
                                     <option value="vendor">Vendor With Driver</option>
-                                    <option value="both">Host + Vendor</option>
+                                    
                                 </select>
                             @endif
                             @error('partnerType') <p class="text-xs text-red-600">{{ $message }}</p> @enderror

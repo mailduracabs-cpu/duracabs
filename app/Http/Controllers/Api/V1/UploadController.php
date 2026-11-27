@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers\Api\V1;
 
+use App\Services\Media\MediaService;
+use App\Enums\MediaType;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
@@ -32,7 +34,10 @@ class UploadController extends BaseApiController
 
         $filename = time().'_'.Str::random(8).'.'.$file->getClientOriginalExtension();
 
-        $path = $file->storeAs($folder,$filename,'public');
+        $media = app(MediaService::class)->uploadApplicationFile($file, MediaType::Other,
+            $request->user(), 'api_image', 'app-image', ['directory' => $folder]);
+        $path = $media->storedPath();
+        $filename = basename($path);
 
         return $this->success([
             'file_name'=>$filename,
@@ -62,17 +67,28 @@ class UploadController extends BaseApiController
 
         $files=[];
 
+        $created = [];
+        try {
         foreach($request->file('images') as $image){
 
             $filename=time().'_'.Str::random(8).'.'.$image->getClientOriginalExtension();
 
-            $path=$image->storeAs($folder,$filename,'public');
+            $media = app(MediaService::class)->uploadApplicationFile($image, MediaType::Other,
+                $request->user(), 'api_image', 'app-image', ['directory' => $folder]);
+            $path = $media->storedPath();
+            $created[] = $path;
+            $filename = basename($path);
 
             $files[]=[
                 'name'=>$filename,
                 'path'=>$path,
                 'url'=>asset('storage/'.$path)
             ];
+        }
+
+        } catch (\Throwable $error) {
+            foreach ($created as $path) app(MediaService::class)->deleteApplicationFile('public', $path);
+            throw $error;
         }
 
         return $this->success($files,'Images uploaded successfully');
@@ -131,7 +147,14 @@ class UploadController extends BaseApiController
 
         $filename=time().'_'.Str::random(8).'.'.$file->getClientOriginalExtension();
 
-        $path=$file->storeAs($folder,$filename,'public');
+        if (str_starts_with((string) $file->getMimeType(), 'image/')) {
+            $media = app(MediaService::class)->uploadApplicationFile($file, MediaType::Other,
+                $request->user(), 'api_image', 'app-image', ['directory' => $folder]);
+            $path = $media->storedPath();
+            $filename = basename($path);
+        } else {
+            $path=$file->storeAs($folder,$filename,'public');
+        }
 
         return $this->success([
             'file_name'=>$filename,
@@ -157,7 +180,7 @@ class UploadController extends BaseApiController
         }
 
         if(Storage::disk('public')->exists($request->path)){
-            Storage::disk('public')->delete($request->path);
+            app(MediaService::class)->deleteApplicationFile('public', $request->path);
 
             return $this->success(null,'File deleted successfully');
         }
@@ -182,17 +205,22 @@ class UploadController extends BaseApiController
             return $this->error($validator->errors()->first(),422);
         }
 
-        if(Storage::disk('public')->exists($request->old_path)){
-            Storage::disk('public')->delete($request->old_path);
-        }
-
         $folder=dirname($request->old_path);
 
         $file=$request->file('file');
 
         $filename=time().'_'.Str::random(8).'.'.$file->getClientOriginalExtension();
 
-        $path=$file->storeAs($folder,$filename,'public');
+        if (str_starts_with((string) $file->getMimeType(), 'image/')) {
+            $media = app(MediaService::class)->uploadApplicationFile($file, MediaType::Other,
+                $request->user(), 'api_image', 'app-image', ['directory' => $folder]);
+            $path = $media->storedPath();
+            $filename = basename($path);
+        } else {
+            $path=$file->storeAs($folder,$filename,'public');
+        }
+
+        if (Storage::disk('public')->exists($request->old_path)) app(MediaService::class)->deleteApplicationFile('public', $request->old_path);
 
         return $this->success([
             'file_name'=>$filename,
